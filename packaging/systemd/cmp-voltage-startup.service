@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Apply the startup profile for NVIDIA CMP 40HX
+After=systemd-modules-load.service nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+ExecStart=/var/lib/cmp-voltage/cmp-voltage-startup --apply-startup
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

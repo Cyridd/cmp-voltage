@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            pkg-config libegl-dev libgl-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cmp-voltage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install MSRV
+        run: rustup toolchain install 1.88.0 --profile minimal
+
+      - name: Format
+        run: cargo +stable fmt --all --check
+
+      - name: Clippy
+        run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test on the minimum supported Rust version
+        run: cargo +1.88.0 test --workspace --locked
+
+      - name: Test on the stable Rust version
+        run: cargo +stable test --workspace --locked
+
+      - name: Test curve calculations
+        if: runner.os == 'Linux'
+        run: python3 -B -m unittest discover -s tools/curve-lab -v

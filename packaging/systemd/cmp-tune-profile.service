@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=Apply one tuning profile to all NVIDIA CMP 40HX cards
+After=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+Environment=CMP_PROFILE=efficient
+ExecStart=/usr/local/bin/cmp-ctl apply ${CMP_PROFILE}
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+/target/
+/dist/
+/artifacts/
+__pycache__/
+
+/cmp-voltage
+/cmp-voltage.exe
+/cmp-ctl
+/cmp-ctl.exe

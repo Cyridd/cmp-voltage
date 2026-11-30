@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Build and release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+            extension: tar.gz
+          - os: windows-2022
+            platform: windows-x64
+            extension: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            pkg-config libegl-dev libgl-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxi-dev libxkbcommon-dev libxrandr-dev
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cmp-voltage
+          save-if: false
+
+      - name: Test
+        run: cargo +stable test --workspace --locked
+
+      - name: Build
+        run: cargo +stable build --workspace --release --locked
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          stage=dist/cmp-voltage-linux-x64
+          mkdir -p "$stage/docs" "$stage/packaging/systemd"
+          install -m 0755 target/release/cmp-voltage "$stage/cmp-voltage"
+          install -m 0755 target/release/cmp-ctl "$stage/cmp-ctl"
+          cp LICENSE README.md config/profiles.conf "$stage/"
+          cp -R docs/. "$stage/docs/"
+          cp packaging/systemd/cmp-tune-*.service "$stage/packaging/systemd/"
+          tar -C dist -czf "$stage.tar.gz" cmp-voltage-linux-x64
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = 'dist/cmp-voltage-windows-x64'
+          New-Item -ItemType Directory -Path "$stage/docs" -Force | Out-Null
+          Copy-Item target/release/cmp-voltage.exe "$stage/cmp-voltage.exe"
+          Copy-Item target/release/cmp-ctl.exe "$stage/cmp-ctl.exe"
+          Copy-Item -Path LICENSE,README.md,config/profiles.conf -Destination $stage
+          Copy-Item -Path docs/* -Destination "$stage/docs" -Recurse
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cmp-voltage-${{ matrix.platform }}
+          path: dist/cmp-voltage-${{ matrix.platform }}.${{ matrix.extension }}
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cmp-voltage-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: sha256sum cmp-voltage-linux-x64.tar.gz cmp-voltage-windows-x64.zip > SHA256SUM
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            dist/cmp-voltage-linux-x64.tar.gz \
+            dist/cmp-voltage-windows-x64.zip \
+            dist/SHA256SUM
