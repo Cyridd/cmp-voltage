@@ -22,9 +22,9 @@ mod windows;
 use windows as platform;
 
 pub const WHEN: &str = if cfg!(windows) {
-    "at sign-in"
+    "at sign-in and resume"
 } else {
-    "at boot"
+    "at boot and resume"
 };
 const SNAPSHOT: &str = "profile.json";
 

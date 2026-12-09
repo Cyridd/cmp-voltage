@@ -49,7 +49,7 @@ pub(super) fn enable(_: &Startup, _: &Path) -> Result<(), String> {
         "Reload systemd units",
     )?;
     run(
-        Command::new("/usr/bin/systemctl").args(["enable", UNIT]),
+        Command::new("/usr/bin/systemctl").args(["reenable", UNIT]),
         "Enable systemd startup service",
     )
 }
@@ -59,4 +59,22 @@ pub(super) fn disable(_: &Startup) -> Result<(), String> {
         Command::new("/usr/bin/systemctl").args(["disable", UNIT]),
         "Disable systemd startup service",
     )
+}
+
+#[cfg(test)]
+#[test]
+fn systemd_unit_runs_at_boot_and_after_resume() {
+    for target in [
+        "multi-user.target",
+        "suspend.target",
+        "hibernate.target",
+        "hybrid-sleep.target",
+        "suspend-then-hibernate.target",
+    ] {
+        assert!(
+            UNIT_SOURCE.contains(target),
+            "systemd unit must include {target}"
+        );
+    }
+    assert!(!UNIT_SOURCE.contains("RemainAfterExit"));
 }
