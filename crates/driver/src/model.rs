@@ -111,6 +111,14 @@ pub struct Gpu {
     pub pstate: Option<u32>,
     pub draw_mw: Option<u32>,
     pub temperature_c: Option<u32>,
+    #[serde(default)]
+    pub fan_percent: Option<u32>,
+    #[serde(default)]
+    pub gpu_util_percent: Option<u32>,
+    #[serde(default)]
+    pub mem_util_percent: Option<u32>,
+    #[serde(default)]
+    pub throttle_reasons: Option<u64>,
     pub limit_mw: Option<u32>,
     pub factory_mw: Option<u32>,
     pub core_mhz: Option<u32>,
@@ -148,6 +156,35 @@ impl Gpu {
             self.clock_range,
         ]
     }
+
+    pub fn active_throttle_labels(&self) -> Vec<&'static str> {
+        self.throttle_reasons
+            .map(throttle_reason_labels)
+            .unwrap_or_default()
+    }
+}
+
+/// Decode NVML `nvmlClocksEventReason*` / `nvmlClocksThrottleReason*` bitmasks
+/// into short human-readable labels, excluding `GpuIdle` unless it is the only flag.
+pub fn throttle_reason_labels(mask: u64) -> Vec<&'static str> {
+    const REASONS: [(u64, &str); 8] = [
+        (0x0000_0000_0000_0004, "Power cap"),
+        (0x0000_0000_0000_0020, "SW thermal"),
+        (0x0000_0000_0000_0040, "HW thermal"),
+        (0x0000_0000_0000_0008, "HW slowdown"),
+        (0x0000_0000_0000_0080, "Power brake"),
+        (0x0000_0000_0000_0002, "App clocks"),
+        (0x0000_0000_0000_0010, "Sync boost"),
+        (0x0000_0000_0000_0100, "Display clock"),
+    ];
+    let mut labels: Vec<&'static str> = REASONS
+        .iter()
+        .filter_map(|&(bit, label)| (mask & bit != 0).then_some(label))
+        .collect();
+    if labels.is_empty() && mask & 0x1 != 0 {
+        labels.push("Idle");
+    }
+    labels
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -200,5 +237,19 @@ mod tests {
         edit.mem_offset = None;
         edit.clock_min = Some(1600);
         assert!(edit.validate(&gpu).is_err());
+    }
+
+    #[test]
+    fn throttle_reason_labels_decode_active_limits_and_idle() {
+        assert!(throttle_reason_labels(0).is_empty());
+        assert_eq!(throttle_reason_labels(0x1), ["Idle"]);
+        assert_eq!(
+            throttle_reason_labels(0x1 | 0x4 | 0x20),
+            ["Power cap", "SW thermal"]
+        );
+        assert_eq!(
+            throttle_reason_labels(0x40 | 0x80),
+            ["HW thermal", "Power brake"]
+        );
     }
 }

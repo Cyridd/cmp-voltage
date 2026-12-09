@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand};
 use cmp_driver::{
     Monitor, NamedProfile, Operation, Settings, Target, VfLock, apply_named_profile,
     delete_named_profile, load_named_profile, named_profile_dir, named_profiles, profile_gpu,
-    save_named_profile,
+    rename_named_profile, save_named_profile, save_named_profile_overwrite,
 };
 use std::{path::PathBuf, process::ExitCode, thread, time::Duration};
 
@@ -88,12 +88,26 @@ enum ProfileAction {
     List,
     Save {
         name: String,
+        /// Replace an existing profile of the same name.
+        #[arg(long)]
+        overwrite: bool,
+        /// Optional lower graphics clock bound in MHz (saves profile v2).
+        #[arg(long)]
+        clock_min: Option<i32>,
+        /// Optional upper graphics clock bound in MHz (saves profile v2).
+        #[arg(long)]
+        clock_max: Option<i32>,
     },
     Show {
         name: String,
     },
     Apply {
         name: String,
+    },
+    /// Rename a saved profile on disk.
+    Rename {
+        old_name: String,
+        new_name: String,
     },
     /// Delete a saved profile by name.
     Delete {
@@ -175,7 +189,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut monitor = Monitor::default();
             if csv {
                 println!(
-                    "unix_ms,gpu_index,pstate,voltage_mv,core_mhz,memory_mhz,power_w,power_limit_w,temperature_c"
+                    "unix_ms,gpu_index,pstate,voltage_mv,core_mhz,memory_mhz,power_w,power_limit_w,temperature_c,fan_percent,gpu_util_percent,mem_util_percent,throttle_reasons"
                 );
             }
             for i in 0..samples {
@@ -203,8 +217,12 @@ fn run(cli: Cli) -> Result<(), String> {
                             v.map(|x| (f64::from(x) / 1000.0).to_string())
                                 .unwrap_or_default()
                         };
+                        let throttle = g
+                            .throttle_reasons
+                            .map(|r| format!("0x{r:x}"))
+                            .unwrap_or_default();
                         println!(
-                            "{ms},{},{},{},{},{},{},{},{}",
+                            "{ms},{},{},{},{},{},{},{},{},{},{},{},{}",
                             g.index,
                             value(g.pstate),
                             g.voltage_mv.map(|v| v.to_string()).unwrap_or_default(),
@@ -212,7 +230,11 @@ fn run(cli: Cli) -> Result<(), String> {
                             value(g.mem_mhz),
                             watts(g.draw_mw),
                             watts(g.limit_mw),
-                            value(g.temperature_c)
+                            value(g.temperature_c),
+                            value(g.fan_percent),
+                            value(g.gpu_util_percent),
+                            value(g.mem_util_percent),
+                            throttle
                         );
                     }
                 } else if json {
@@ -228,8 +250,20 @@ fn run(cli: Cli) -> Result<(), String> {
                         let vf = g
                             .vf_lock
                             .map_or_else(|| "unavailable".into(), |l| l.to_string());
+                        let throttle = match g.throttle_reasons {
+                            None => "n/a".into(),
+                            Some(0) => "none".into(),
+                            Some(mask) => {
+                                let labels = cmp_driver::throttle_reason_labels(mask);
+                                if labels.is_empty() {
+                                    format!("0x{mask:x}")
+                                } else {
+                                    labels.join(", ")
+                                }
+                            }
+                        };
                         println!(
-                            "GPU {}: NVIDIA CMP 40HX\n  Core voltage: {} mV ({})\n  P-state: {}\n  Board power: {} W (limit {} W)\n  Core / memory clock: {} / {} MHz\n  Core / memory offset: {} / {} MHz\n  Graphics V/F point: {vf}",
+                            "GPU {}: NVIDIA CMP 40HX\n  Core voltage: {} mV ({})\n  P-state: {}\n  Board power: {} W (limit {} W)\n  Temperature / fan: {} C / {}%\n  Utilization (GPU / mem): {}% / {}%\n  Clock limits: {throttle}\n  Core / memory clock: {} / {} MHz\n  Core / memory offset: {} / {} MHz\n  Graphics V/F point: {vf}",
                             g.index,
                             g.voltage_mv.map_or("n/a".into(), |v| v.to_string()),
                             g.voltage_source,
@@ -238,6 +272,10 @@ fn run(cli: Cli) -> Result<(), String> {
                                 .map_or("n/a".into(), |p| format!("P{p}")),
                             fmt(g.draw_mw, 1000.),
                             fmt(g.limit_mw, 1000.),
+                            fmt(g.temperature_c, 1.),
+                            fmt(g.fan_percent, 1.),
+                            fmt(g.gpu_util_percent, 1.),
+                            fmt(g.mem_util_percent, 1.),
                             fmt(g.core_mhz, 1.),
                             fmt(g.mem_mhz, 1.),
                             g.core_offset
@@ -257,9 +295,22 @@ fn run(cli: Cli) -> Result<(), String> {
                         println!("{name}");
                     }
                 }
-                ProfileAction::Save { name } => {
-                    let profile = NamedProfile::capture(&profile_gpu(target)?)?;
-                    save_named_profile(&directory, &name, &profile)?;
+                ProfileAction::Save {
+                    name,
+                    overwrite,
+                    clock_min,
+                    clock_max,
+                } => {
+                    let profile = NamedProfile::capture_with_clocks(
+                        &profile_gpu(target)?,
+                        clock_min,
+                        clock_max,
+                    )?;
+                    if overwrite {
+                        save_named_profile_overwrite(&directory, &name, &profile)?;
+                    } else {
+                        save_named_profile(&directory, &name, &profile)?;
+                    }
                     println!("Saved profile {name}.");
                 }
                 ProfileAction::Show { name } => {
@@ -269,6 +320,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 ProfileAction::Apply { name } => {
                     let profile = load_named_profile(&directory, &name)?;
                     println!("{}", apply_named_profile(target, &profile)?);
+                }
+                ProfileAction::Rename { old_name, new_name } => {
+                    rename_named_profile(&directory, &old_name, &new_name)?;
+                    println!("Renamed profile {old_name} to {new_name}.");
                 }
                 ProfileAction::Delete { name } => {
                     delete_named_profile(&directory, &name)?;

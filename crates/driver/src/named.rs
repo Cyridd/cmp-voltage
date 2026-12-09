@@ -17,6 +17,10 @@ pub struct NamedProfile {
     pub(crate) core_offset_mhz: i32,
     pub(crate) memory_offset_mhz: i32,
     pub(crate) vf_lock: VfLock,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) clock_min_mhz: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) clock_max_mhz: Option<i32>,
     pub(crate) curve: Vec<SavedOffset>,
 }
 
@@ -25,8 +29,34 @@ pub(crate) struct SavedOffset(pub u8, pub NonZeroU32, pub i32);
 
 impl NamedProfile {
     pub fn capture(gpu: &Gpu) -> Result<Self, String> {
+        Self::capture_with_clocks(gpu, None, None)
+    }
+
+    pub fn capture_with_clocks(
+        gpu: &Gpu,
+        clock_min_mhz: Option<i32>,
+        clock_max_mhz: Option<i32>,
+    ) -> Result<Self, String> {
+        if clock_min_mhz.is_some() || clock_max_mhz.is_some() {
+            let [lo, hi] = gpu
+                .clock_range
+                .ok_or("Graphics clock range unavailable on this GPU")?;
+            let min = clock_min_mhz.unwrap_or(lo);
+            let max = clock_max_mhz.unwrap_or(hi);
+            if !(lo..=hi).contains(&min) || !(lo..=hi).contains(&max) {
+                return Err(format!("Clock bounds must be between {lo} and {hi} MHz"));
+            }
+            if min > max {
+                return Err("Minimum clock exceeds maximum clock".into());
+            }
+        }
+        let version = if clock_min_mhz.is_some() || clock_max_mhz.is_some() {
+            2
+        } else {
+            1
+        };
         let profile = Self {
-            version: 1,
+            version,
             power_mw: gpu.limit_mw.ok_or("Power limit unavailable")?,
             core_offset_mhz: gpu
                 .core_offset
@@ -39,6 +69,8 @@ impl NamedProfile {
                 .ok_or("Memory offset unavailable")?
                 .current,
             vf_lock: gpu.vf_lock.ok_or("Graphics V/F lock unavailable")?,
+            clock_min_mhz,
+            clock_max_mhz,
             curve: editable(gpu)?
                 .iter()
                 .map(|p| SavedOffset(p.slot, p.voltage_uv, p.delta_khz))
@@ -49,11 +81,23 @@ impl NamedProfile {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.version != 1 {
+        if !matches!(self.version, 1 | 2) {
             return Err(format!(
                 "Unsupported named profile version {}",
                 self.version
             ));
+        }
+        if self.version == 1 && (self.clock_min_mhz.is_some() || self.clock_max_mhz.is_some()) {
+            return Err("Clock bounds require named profile version 2".into());
+        }
+        if self.clock_min_mhz.is_some_and(|v| v <= 0) || self.clock_max_mhz.is_some_and(|v| v <= 0)
+        {
+            return Err("Clock bounds in named profile must be positive".into());
+        }
+        if let (Some(lo), Some(hi)) = (self.clock_min_mhz, self.clock_max_mhz)
+            && lo > hi
+        {
+            return Err("Minimum clock exceeds maximum clock in named profile".into());
         }
         if self.power_mw == 0
             || self.curve.is_empty()
@@ -117,6 +161,22 @@ impl NamedProfile {
                 "Graphics V/F lock {} → {}",
                 current.vf_lock, self.vf_lock
             ));
+        }
+        if self.clock_min_mhz.is_some() || self.clock_max_mhz.is_some() {
+            let [lo, hi] = gpu
+                .clock_range
+                .ok_or("Graphics clock range unavailable on this GPU")?;
+            let min = self.clock_min_mhz.unwrap_or(lo);
+            let max = self.clock_max_mhz.unwrap_or(hi);
+            if !(lo..=hi).contains(&min) || !(lo..=hi).contains(&max) {
+                return Err(format!(
+                    "Clock bounds ({min}–{max} MHz) are outside the supported range ({lo}–{hi} MHz)"
+                ));
+            }
+            if min > max {
+                return Err("Minimum clock exceeds maximum clock".into());
+            }
+            changes.push(format!("Clock lock {min}–{max} MHz"));
         }
         changes.push(format!(
             "Curve offsets change at {points} of {} points",
@@ -241,32 +301,104 @@ pub fn load_named_profile(dir: &Path, name: &str) -> Result<NamedProfile, String
     Ok(profile)
 }
 
+pub fn named_profile_exists(dir: &Path, name: &str) -> Result<bool, String> {
+    let path = profile_path(dir, name)?;
+    match fs::metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("Cannot inspect named profile {name}: {e}")),
+    }
+}
+
 pub fn delete_named_profile(dir: &Path, name: &str) -> Result<(), String> {
     fs::remove_file(profile_path(dir, name)?)
         .map_err(|e| format!("Cannot delete named profile {name}: {e}"))
 }
 
+pub fn rename_named_profile(dir: &Path, old_name: &str, new_name: &str) -> Result<(), String> {
+    let old_path = profile_path(dir, old_name)?;
+    let new_path = profile_path(dir, new_name)?;
+    if old_name == new_name {
+        return Err("New profile name must differ from the current name".into());
+    }
+    if !old_path.exists() {
+        return Err(format!("Named profile {old_name} does not exist"));
+    }
+    match fs::hard_link(&old_path, &new_path) {
+        Ok(()) => fs::remove_file(&old_path).map_err(|e| {
+            let _ = fs::remove_file(&new_path);
+            format!("Cannot finish renaming profile {old_name} to {new_name}: {e}")
+        }),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            Err(format!("Named profile {new_name} already exists"))
+        }
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            if new_path.exists() {
+                return Err(format!("Named profile {new_name} already exists"));
+            }
+            fs::rename(&old_path, &new_path)
+                .map_err(|e| format!("Cannot rename named profile {old_name} to {new_name}: {e}"))
+        }
+        Err(e) => Err(format!(
+            "Cannot rename named profile {old_name} to {new_name}: {e}"
+        )),
+    }
+}
+
 pub fn save_named_profile(dir: &Path, name: &str, profile: &NamedProfile) -> Result<(), String> {
+    save_named_profile_inner(dir, name, profile, false)
+}
+
+pub fn save_named_profile_overwrite(
+    dir: &Path,
+    name: &str,
+    profile: &NamedProfile,
+) -> Result<(), String> {
+    save_named_profile_inner(dir, name, profile, true)
+}
+
+fn save_named_profile_inner(
+    dir: &Path,
+    name: &str,
+    profile: &NamedProfile,
+    overwrite: bool,
+) -> Result<(), String> {
     let path = profile_path(dir, name)?;
     profile.validate()?;
     let mut contents = serde_json::to_vec_pretty(profile).map_err(|e| e.to_string())?;
     contents.push(b'\n');
     fs::create_dir_all(dir).map_err(|e| format!("Cannot create profile directory: {e}"))?;
+    if !overwrite {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("Cannot create named profile {name}: {e}"))?;
+        let result = file.write_all(&contents).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = result {
+            let cleanup = fs::remove_file(&path);
+            return Err(match cleanup {
+                Ok(()) => format!("Cannot save named profile {name}: {e}"),
+                Err(cleanup) => format!(
+                    "Cannot save named profile {name}: {e}; cannot remove incomplete file: {cleanup}"
+                ),
+            });
+        }
+        return Ok(());
+    }
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
-        .map_err(|e| format!("Cannot create named profile {name}: {e}"))?;
+        .open(&tmp)
+        .map_err(|e| format!("Cannot prepare named profile {name}: {e}"))?;
     let result = file.write_all(&contents).and_then(|()| file.sync_all());
     drop(file);
+    let result = result.and_then(|()| fs::rename(&tmp, &path));
     if let Err(e) = result {
-        let cleanup = fs::remove_file(&path);
-        return Err(match cleanup {
-            Ok(()) => format!("Cannot save named profile {name}: {e}"),
-            Err(cleanup) => format!(
-                "Cannot save named profile {name}: {e}; cannot remove incomplete file: {cleanup}"
-            ),
-        });
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Cannot save named profile {name}: {e}"));
     }
     Ok(())
 }
@@ -346,5 +478,81 @@ mod tests {
         ] {
             assert!(profile_path(Path::new("profiles"), name).is_err());
         }
+    }
+
+    #[test]
+    fn v2_profile_supports_clock_bounds_and_keeps_v1_compatible() {
+        let mut gpu: Gpu = serde_json::from_value(serde_json::json!({
+            "index": 0, "pci": "fixture", "voltage_source": "fixture",
+            "limit_mw": 150000, "power_range_mw": [110000, 220000],
+            "clock_range": [300, 2100],
+            "core_offset": {"current": 0, "minimum": -300, "maximum": 300},
+            "mem_offset": {"current": 0, "minimum": -500, "maximum": 500},
+            "vf_lock": "auto", "vf_writable": true
+        }))
+        .unwrap();
+        gpu.table_setter = true;
+        let voltage = NonZeroU32::new(725000).unwrap();
+        gpu.vf_points = vec![VfPoint {
+            voltage_uv: voltage,
+            clock_khz: 1350000,
+        }];
+        gpu.editor_points = Some(Ok(vec![CurvePoint {
+            slot: 4,
+            voltage_uv: voltage,
+            clock_khz: 1350000,
+            delta_khz: 0,
+        }]));
+        let v2 = NamedProfile::capture_with_clocks(&gpu, None, Some(1500)).unwrap();
+        assert_eq!(v2.version, 2);
+        assert!(
+            v2.preview(&gpu)
+                .unwrap()
+                .contains("Clock lock 300–1500 MHz")
+        );
+        assert!(NamedProfile::capture_with_clocks(&gpu, Some(1600), Some(1500)).is_err());
+        assert!(NamedProfile::capture_with_clocks(&gpu, Some(2200), None).is_err());
+
+        // Legacy v1 JSON without clock fields remains valid.
+        let v1: NamedProfile = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "power_mw": 150000,
+            "core_offset_mhz": 0,
+            "memory_offset_mhz": 0,
+            "vf_lock": "auto",
+            "curve": [[4, 725000, 0]]
+        }))
+        .unwrap();
+        assert!(v1.validate().is_ok());
+        assert!(v1.preview(&gpu).is_ok());
+    }
+
+    #[test]
+    fn overwrite_and_rename_preserve_profiles_safely() {
+        let dir =
+            std::env::temp_dir().join(format!("cmp-voltage-named-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let voltage = NonZeroU32::new(725000).unwrap();
+        let mut p1 = NamedProfile {
+            version: 1,
+            power_mw: 150000,
+            core_offset_mhz: 0,
+            memory_offset_mhz: 0,
+            vf_lock: VfLock::Auto,
+            clock_min_mhz: None,
+            clock_max_mhz: None,
+            curve: vec![SavedOffset(4, voltage, 0)],
+        };
+        save_named_profile(&dir, "quiet", &p1).unwrap();
+        assert!(named_profile_exists(&dir, "quiet").unwrap());
+        assert!(save_named_profile(&dir, "quiet", &p1).is_err());
+        p1.power_mw = 135000;
+        save_named_profile_overwrite(&dir, "quiet", &p1).unwrap();
+        assert_eq!(load_named_profile(&dir, "quiet").unwrap().power_mw, 135000);
+        rename_named_profile(&dir, "quiet", "silent").unwrap();
+        assert!(!named_profile_exists(&dir, "quiet").unwrap());
+        assert_eq!(load_named_profile(&dir, "silent").unwrap().power_mw, 135000);
+        assert!(rename_named_profile(&dir, "silent", "silent").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

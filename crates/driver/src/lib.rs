@@ -7,8 +7,9 @@ pub use curve::{
 mod model;
 mod named;
 pub use named::{
-    NamedProfile, delete_named_profile, load_named_profile, named_profile_dir, named_profiles,
-    profile_gpu, save_named_profile,
+    NamedProfile, delete_named_profile, load_named_profile, named_profile_dir,
+    named_profile_exists, named_profiles, profile_gpu, rename_named_profile, save_named_profile,
+    save_named_profile_overwrite,
 };
 mod nvml;
 #[cfg(target_os = "linux")]
@@ -22,14 +23,16 @@ mod profiles;
 mod transaction;
 mod tuning;
 pub use transaction::{
-    NamedRequest, TrialOutcome, TrialRequest, apply_named_profile, apply_named_profile_if,
-    trial_curve,
+    DEFAULT_TRIAL_SECS, MAX_TRIAL_SECS, MIN_TRIAL_SECS, NamedRequest, TrialOutcome, TrialRequest,
+    apply_named_profile, apply_named_profile_if, trial_curve,
 };
 mod vf;
 mod voltage;
 pub use vf::{VfLock, VfPoint, list_vf_points};
 
-pub use model::{Gpu, LABELS, Offset, Request, Settings, VfRequest, WriteRequest};
+pub use model::{
+    Gpu, LABELS, Offset, Request, Settings, VfRequest, WriteRequest, throttle_reason_labels,
+};
 use nvml::{CORE, Device, MEM, Metric, Nvml, OffsetSpec, optional};
 pub use probe::probe;
 pub use profiles::{profiles, read_profiles};
@@ -187,6 +190,7 @@ impl Session {
                 .or(b.curve.as_ref().err())
                 .cloned()
                 .or_else(|| (!writable).then(|| "NVAPI graphics lock setter unavailable".into()));
+            let util = n.utilization(d.h);
             out.push(Gpu {
                 editor_points: b.editor_points.clone(),
                 curve_sampled_at: b.curve_sampled_at,
@@ -199,6 +203,10 @@ impl Session {
                 pci: d.pci.clone(),
                 pstate: optional(n.scalar(d.h, Metric::State))?,
                 temperature_c: n.temperature(d.h),
+                fan_percent: n.fan_speed(d.h),
+                gpu_util_percent: util.map(|(gpu, _)| gpu),
+                mem_util_percent: util.map(|(_, mem)| mem),
+                throttle_reasons: n.throttle_reasons(d.h),
                 draw_mw: optional(n.scalar(d.h, Metric::Power))?,
                 limit_mw: optional(n.scalar(d.h, Metric::Limit))?,
                 core_mhz: optional(n.clock(d.h, CORE))?,

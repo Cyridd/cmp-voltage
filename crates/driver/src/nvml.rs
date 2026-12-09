@@ -29,7 +29,14 @@ struct Vf {
     min: i32,
     max: i32,
 }
-const _: () = assert!(size_of::<Pci>() == 68 && size_of::<Vf>() == 24);
+#[repr(C)]
+#[derive(Default)]
+struct Utilization {
+    gpu: u32,
+    memory: u32,
+}
+const _: () =
+    assert!(size_of::<Pci>() == 68 && size_of::<Vf>() == 24 && size_of::<Utilization>() == 8);
 impl Vf {
     fn p0(domain: i32) -> Self {
         Self {
@@ -116,6 +123,10 @@ exports! {
     limit:Scalar=>"nvmlDeviceGetPowerManagementLimit", factory:Scalar=>"nvmlDeviceGetPowerManagementDefaultLimit",
     bounds:extern "C" fn(Handle,&mut u32,&mut u32)->i32=>"nvmlDeviceGetPowerManagementLimitConstraints",
     temperature:extern "C" fn(Handle,u32,&mut u32)->i32=>"nvmlDeviceGetTemperature",
+    fan_speed:Scalar=>"nvmlDeviceGetFanSpeed",
+    utilization:extern "C" fn(Handle,&mut Utilization)->i32=>"nvmlDeviceGetUtilizationRates",
+    clocks_event_reasons:extern "C" fn(Handle,&mut u64)->i32=>"nvmlDeviceGetCurrentClocksEventReasons",
+    clocks_throttle_reasons:extern "C" fn(Handle,&mut u64)->i32=>"nvmlDeviceGetCurrentClocksThrottleReasons",
     clocks:extern "C" fn(Handle,i32,&mut u32)->i32=>"nvmlDeviceGetClockInfo",
     memory_steps:extern "C" fn(Handle,&mut u32,*mut u32)->i32=>"nvmlDeviceGetSupportedMemoryClocks",
     graphics_steps:extern "C" fn(Handle,u32,&mut u32,*mut u32)->i32=>"nvmlDeviceGetSupportedGraphicsClocks",
@@ -257,6 +268,22 @@ impl Nvml {
     pub fn temperature(&self, h: Handle) -> Option<u32> {
         let mut celsius = 0;
         (self.api.temperature?(h, 0, &mut celsius) == 0).then_some(celsius)
+    }
+    pub fn fan_speed(&self, h: Handle) -> Option<u32> {
+        let mut percent = 0;
+        (self.api.fan_speed?(h, &mut percent) == 0).then_some(percent)
+    }
+    pub fn utilization(&self, h: Handle) -> Option<(u32, u32)> {
+        let mut rates = Utilization::default();
+        (self.api.utilization?(h, &mut rates) == 0).then_some((rates.gpu, rates.memory))
+    }
+    pub fn throttle_reasons(&self, h: Handle) -> Option<u64> {
+        let f = self
+            .api
+            .clocks_event_reasons
+            .or(self.api.clocks_throttle_reasons)?;
+        let mut reasons = 0;
+        (f(h, &mut reasons) == 0).then_some(reasons)
     }
     pub fn power_bounds(&self, h: Handle) -> Call<[i32; 2]> {
         let (mut lo, mut hi) = (0, 0);

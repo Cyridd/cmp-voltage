@@ -4,7 +4,7 @@ use crate::{
     curve::{self, Snapshot},
     nvml::{CORE, MEM},
     platform::writer_lock,
-    tuning::{Control, Controls, Hardware, range, verify},
+    tuning::{Clock, Control, Controls, Hardware, range, verify},
     voltage::{Nvapi, Rail},
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ pub struct NamedRequest {
 pub struct TrialRequest {
     pub curve: CurveRequest,
     pub vf_lock: Option<VfLock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,8 +33,20 @@ pub enum TrialOutcome {
     Restored,
 }
 
-const TRIAL_TIME: Duration = Duration::from_secs(30);
+pub const MIN_TRIAL_SECS: u64 = 5;
+pub const DEFAULT_TRIAL_SECS: u64 = 30;
+pub const MAX_TRIAL_SECS: u64 = 120;
 const OFFSETS_ONLY: [u32; 4] = [0; 4];
+
+fn trial_duration(seconds: Option<u64>) -> Result<Duration, String> {
+    let secs = seconds.unwrap_or(DEFAULT_TRIAL_SECS);
+    if !(MIN_TRIAL_SECS..=MAX_TRIAL_SECS).contains(&secs) {
+        return Err(format!(
+            "Trial duration must be between {MIN_TRIAL_SECS} and {MAX_TRIAL_SECS} seconds"
+        ));
+    }
+    Ok(Duration::from_secs(secs))
+}
 
 fn validate_lock(api: &Nvapi, rail: Rail, mode: VfLock) -> Result<i32, String> {
     if !api.vf_writable() {
@@ -179,6 +193,24 @@ pub fn apply_named_profile_if(
         ];
         let lock_before = hw.get(Control::Vf)?;
         let lock_wanted = validate_lock(api, rail, profile.vf_lock)?;
+        let clock_lock = if profile.clock_min_mhz.is_some() || profile.clock_max_mhz.is_some() {
+            let bounds = crate::nvml::optional(n.clock_bounds(d.h))?
+                .flatten()
+                .ok_or("Graphics clock range unavailable")?;
+            let lo = profile.clock_min_mhz.unwrap_or(bounds[0]);
+            let hi = profile.clock_max_mhz.unwrap_or(bounds[1]);
+            range("minimum clock", lo, Some(bounds))?;
+            range("maximum clock", hi, Some(bounds))?;
+            if lo > hi {
+                return Err("Minimum clock exceeds maximum clock".into());
+            }
+            Clock::Lock(
+                lo.try_into().map_err(|_| "Invalid lower clock")?,
+                hi.try_into().map_err(|_| "Invalid upper clock")?,
+            )
+        } else {
+            Clock::Keep
+        };
         let before = api.curve_snapshot(rail)?;
         let bounds = [core.min, core.max];
         let edits = named_edits(&before, profile)?;
@@ -205,6 +237,7 @@ pub fn apply_named_profile_if(
                 verify(&hw, control, wanted)?;
             }
             curve::verify(&api.curve_snapshot(rail)?, &desired, OFFSETS_ONLY)?;
+            hw.clock(clock_lock)?;
             Ok(format!(
                 "GPU {}: profile applied and verified ({} curve offsets written).",
                 d.index,
@@ -228,6 +261,7 @@ pub fn trial_curve(
     request: TrialRequest,
     wait_for_keep: impl FnOnce(Instant) -> bool,
 ) -> Result<TrialOutcome, String> {
+    let duration = trial_duration(request.duration_secs)?;
     let r = request.curve;
     let _writer = writer_lock()?;
     curve::with_card(
@@ -287,7 +321,7 @@ pub fn trial_curve(
                     lock_before,
                 )
             };
-            complete_trial(applied, TRIAL_TIME, wait_for_keep, restore)
+            complete_trial(applied, duration, wait_for_keep, restore)
         },
     )
 }
@@ -349,5 +383,15 @@ mod tests {
             result,
             Err("lock write failed\ncurve rollback failed".to_owned())
         );
+    }
+
+    #[test]
+    fn trial_duration_defaults_to_thirty_and_validates_bounds() {
+        assert_eq!(trial_duration(None), Ok(Duration::from_secs(30)));
+        assert_eq!(trial_duration(Some(15)), Ok(Duration::from_secs(15)));
+        assert_eq!(trial_duration(Some(60)), Ok(Duration::from_secs(60)));
+        assert!(trial_duration(Some(0)).is_err());
+        assert!(trial_duration(Some(4)).is_err());
+        assert!(trial_duration(Some(121)).is_err());
     }
 }
