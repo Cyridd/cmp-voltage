@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
     history::History,
-    view::{LIVE, LOCK, vf_readouts},
+    view::{error_color, live_color, lock_color, vf_readouts},
 };
 use cmp_driver::{CurveEdit, CurvePoint, CurveRequest, Gpu, TrialRequest, VfLock};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
@@ -515,7 +515,7 @@ impl Editor {
                 });
                 if let Some(e) = range_error {
                     ui.colored_label(
-                        Color32::DARK_RED,
+                        error_color(ui.visuals().dark_mode),
                         format!(
                             "The draft exceeds the offset range at {} mV.",
                             f64::from(e.before.voltage_uv.get()) / 1000.0
@@ -660,7 +660,7 @@ impl Editor {
                     }
                 });
                 if let Err(message) = feedback {
-                    ui.colored_label(Color32::DARK_RED, message);
+                    ui.colored_label(error_color(ui.visuals().dark_mode), message);
                 }
                 if self.readback_notice {
                     ui.label("The latest curve differs from the verified write. Review the draft before applying again.");
@@ -813,6 +813,17 @@ impl Editor {
                 rect.bottom() - rect.height() * khz / ymax,
             )
         };
+        let dark = ui.visuals().dark_mode;
+        let axis_color = if dark {
+            Color32::from_rgb(164, 184, 174)
+        } else {
+            CURRENT
+        };
+        let grid_color = if dark {
+            Color32::from_rgb(56, 70, 63)
+        } else {
+            Color32::LIGHT_GRAY
+        };
         let paint = ui.painter_at(outer);
         let font = FontId::proportional(11.0);
         paint.text(
@@ -820,18 +831,18 @@ impl Editor {
             Align2::RIGHT_TOP,
             "MHz",
             font.clone(),
-            CURRENT,
+            axis_color,
         );
         for i in 0..=4 {
             let freq = ymax * i as f32 / 4.;
             let y = xy(xmin, freq).y;
-            paint.hline(rect.x_range(), y, Stroke::new(0.7_f32, Color32::LIGHT_GRAY));
+            paint.hline(rect.x_range(), y, Stroke::new(0.7_f32, grid_color));
             paint.text(
                 pos2(rect.left() - 4., y),
                 Align2::RIGHT_CENTER,
                 format!("{:.0}", freq / 1000.),
                 font.clone(),
-                CURRENT,
+                axis_color,
             );
             let uv = xmin + (xmax - xmin) * i as f32 / 4.;
             let x = xy(uv, 0.).x;
@@ -840,7 +851,7 @@ impl Editor {
                 Align2::CENTER_TOP,
                 format!("{:.0}", uv / 1000.),
                 font.clone(),
-                CURRENT,
+                axis_color,
             );
         }
         paint.text(
@@ -848,7 +859,7 @@ impl Editor {
             Align2::RIGHT_BOTTOM,
             "mV",
             font,
-            CURRENT,
+            axis_color,
         );
         let nearest = |pos: Pos2| {
             self.base
@@ -922,7 +933,7 @@ impl Editor {
         if let Some(VfLock::Manual(uv)) = g.vf_lock {
             let x = xy(uv.get() as f32, 0.).x;
             if rect.x_range().contains(x) {
-                lines.vline(x, rect.y_range(), Stroke::new(1.5_f32, LOCK));
+                lines.vline(x, rect.y_range(), Stroke::new(1.5_f32, lock_color(dark)));
             }
         }
         if self.show_stock {
@@ -1006,7 +1017,7 @@ impl Editor {
         lines.circle_stroke(draft[self.selected], 5.0, Stroke::new(2.0_f32, DRAFT));
         if let (Some(mv), Some(mhz)) = (g.voltage_mv, g.core_mhz) {
             let pos = xy(mv as f32 * 1000., mhz as f32 * 1000.);
-            lines.circle_filled(pos, 4.0, LIVE);
+            lines.circle_filled(pos, 4.0, live_color(dark));
         }
     }
 }

@@ -42,11 +42,15 @@ struct App {
     trial: Option<trial::TrialControl>,
     named_profiles: profile_view::Profiles,
     feedback: Result<String, String>,
+    theme: view::ThemeMode,
+    applied_dark: Option<bool>,
 }
 
 impl App {
     fn new(ctx: &Context) -> Self {
-        view::style(ctx);
+        let theme = view::ThemeMode::load();
+        let dark = theme.is_dark(ctx);
+        view::apply_theme(ctx, dark);
         let (samples, status) = match backend::monitor(ctx.clone()) {
             Ok(samples) => (Some(samples), "Connecting…".into()),
             Err(error) => (None, error),
@@ -74,6 +78,8 @@ impl App {
             trial: None,
             named_profiles: profile_view::Profiles::new(),
             feedback,
+            theme,
+            applied_dark: Some(dark),
         }
     }
     fn current(&self) -> Option<&Gpu> {
@@ -140,7 +146,7 @@ impl App {
             other => {
                 self.monitor_status = other
                     .err()
-                    .unwrap_or_else(|| "No CMP 40HX detected.".into());
+                    .unwrap_or_else(|| "No supported NVIDIA CMP HX GPU detected.".into());
                 self.cards.clear();
                 self.vf_choice = None;
                 self.confirmation = None;
@@ -398,6 +404,8 @@ mod tests {
             trial: None,
             named_profiles: profile_view::Profiles::default(),
             feedback: Ok(String::new()),
+            theme: view::ThemeMode::Light,
+            applied_dark: None,
         }
     }
 
