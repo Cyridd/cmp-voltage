@@ -2,18 +2,20 @@
 
 ## Read the card
 
-In the GUI, select a device in **Graphics card**. The voltage trace covers the last 60 seconds. The readouts show board power, core and memory clocks, temperature, fan speed, GPU and memory utilization, and active clock-limit reasons reported by NVML. A dash indicates a missing reading. Hover over the voltage source to see the driver error, if any.
+In the GUI, select a device in **Graphics card**. The theme button on the right of the header cycles between System, Light and Dark themes and saves the choice locally. The voltage trace covers the last 60 seconds. The readouts show board power, core and memory clocks, temperature, fan speed, GPU and memory utilization, and active clock-limit reasons reported by NVML. A dash indicates a missing reading. Hover over the voltage source to see the driver error, if any.
 
 From an extracted Linux release archive, these commands show device details and save telemetry.
 
 ```sh
 ./cmp-ctl probe
+./cmp-ctl probe --json
+./cmp-ctl probe --all --json
 ./cmp-ctl -i 0 status
 ./cmp-ctl -i 0 status --json --samples 10 --interval-ms 1000
 ./cmp-ctl -i 0 status --csv --samples 120 --interval-ms 1000 > run.csv
 ```
 
-On Windows, run the same subcommands with `.\cmp-ctl.exe`. Use the index shown by `probe`. A read-only probe reports driver and device information and checks the driver interfaces. It can be run from a regular PowerShell.
+On Windows, run the same subcommands with `.\cmp-ctl.exe`. Use the index shown by `probe`. A read-only probe reports driver and device information, private NVAPI interface availability and V/F curve grid counts. Pass `--json` for machine-readable output and `--all` to inspect any detected NVIDIA GPU in read-only mode. It can be run from a regular PowerShell.
 
 `status --json` prints one JSON array per sample. CSV includes the Unix timestamp in milliseconds, GPU index, P-state, voltage, core and memory clocks, board power, power limit, GPU temperature, fan percentage, GPU and memory utilization, and active clock-limit reason flags. Missing CSV readings have empty fields. With multiple samples the CLI reuses the driver session.
 
@@ -78,9 +80,9 @@ Select the card and a saved profile in the GUI. Click **Set startup profile…**
 - On Linux, the systemd service `cmp-voltage-startup.service` applies the copy at boot and after resume from suspend or hibernation (`suspend.target`, `hibernate.target`, `hybrid-sleep.target`, `suspend-then-hibernate.target`). Check its output with `journalctl -b -u cmp-voltage-startup.service`. If you use an INI service on the same card, disable that service before setting a named startup profile.
 - On Windows, Task Scheduler runs the copy at sign-in and after resume from sleep (`Microsoft-Windows-Power-Troubleshooter`, Event ID 1) under the same administrator account that confirmed UAC. The task name starts with `CMP Voltage Startup`. The desktop GUI can stay closed on both systems.
 
-Linux stores one system-wide selection. Windows stores one selection per account. The installed copy is tied to the card's PCI address, so the driver can assign a different index at the next boot. The helper waits for the card and driver interfaces to become ready. Run **Set startup profile…** again to replace the installed copy or update the startup helper after a new build.
+Linux stores one system-wide configuration; Windows stores one configuration per account. Multiple cards can each have their own installed startup profile, keyed by PCI address, so the driver can assign different indices at the next boot. Existing single-card startup files remain supported. The helper waits for the configured cards and driver interfaces to become ready. Run **Set startup profile…** again to replace a card's installed copy or update the startup helper after a new build.
 
-**Disable startup…** removes the installed profile. Use **Restore defaults…** to reset the card immediately. Deleting a saved named profile leaves its installed startup copy active until you disable startup.
+**Disable for GPU…** removes the installed profile for the selected card only. **Disable startup…** (or **Disable all startup…** when several cards are configured) removes every installed startup profile and disables the startup task or service. Use **Restore defaults…** to reset the card immediately. Deleting a saved named profile leaves its installed startup copy active until you disable startup.
 
 ## INI presets and reset
 

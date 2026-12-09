@@ -1,9 +1,9 @@
 # cmp-voltage
 
 > [!WARNING]
-> cmp-voltage supports only the NVIDIA CMP 40HX and uses private NVIDIA driver interfaces. Driver updates can affect tuning support. Unstable settings can crash the driver or hang the system. Use this tool at your own risk.
+> cmp-voltage targets NVIDIA CMP HX cards (30HX, 40HX, 50HX, 70HX, 90HX, 170HX) and uses private NVIDIA driver interfaces. Hardware validation so far covers the CMP 40HX (`10de:1f0b`). Driver updates can affect tuning support. Unstable settings can crash the driver or hang the system. Use this tool at your own risk.
 
-cmp-voltage is a desktop application and command-line tool for tuning the NVIDIA CMP 40HX (PCI device ID `10de:1f0b`) on Linux and Windows x64. It monitors voltage, clocks and power through the installed NVIDIA driver. It can change the board power limit, global core and memory offsets, clock bounds, and the graphics voltage/frequency curve.
+cmp-voltage is a desktop application and command-line tool for tuning NVIDIA CMP HX cards on Linux and Windows x64. It monitors voltage, clocks, power, temperature, fan speed, utilization and clock limits through the installed NVIDIA driver. It can change the board power limit, global core and memory offsets, clock bounds, and the graphics voltage/frequency curve.
 
 ## Why cmp-voltage exists
 
@@ -19,7 +19,7 @@ cmp-voltage uses private NVAPI interfaces in the installed NVIDIA driver to read
 
 1. Download your platform's archive from GitHub Releases and extract it. If you have a source checkout, see [Build from source](docs/build.md).
 2. Run `./cmp-voltage` on Linux or open `cmp-voltage.exe` on Windows. Start the GUI as a normal user. GPU writes and startup changes request administrator approval through polkit or UAC. Linux desktop writes need a running polkit authentication agent.
-3. Select the CMP 40HX. Use **Named profiles → Save current** to keep a copy of the card's starting settings. To try a curve edit, open **Curve editor** and use **Test for 30 s**. **Keep** retains the result.
+3. Select a card. Use **Named profiles → Save current** to keep a copy of the card's starting settings. To try a curve edit, open **Curve editor** and use **Test for 30 s**. **Keep** retains the result.
 
 The archive also includes `cmp-ctl` (or `cmp-ctl.exe`) for diagnostics, scripting and profile management. Start with `cmp-ctl probe` and `cmp-ctl -i 0 status`, using the index returned by the probe.
 
