@@ -2,7 +2,7 @@
 
 ## Read the card
 
-In the GUI, select a device in **Graphics card**. The voltage trace covers the last 60 seconds. The readouts show board power and the current core and memory clocks. A dash indicates a missing reading. Hover over the voltage source to see the driver error, if any.
+In the GUI, select a device in **Graphics card**. The voltage trace covers the last 60 seconds. The readouts show board power, core and memory clocks, temperature, fan speed, GPU and memory utilization, and active clock-limit reasons reported by NVML. A dash indicates a missing reading. Hover over the voltage source to see the driver error, if any.
 
 From an extracted Linux release archive, these commands show device details and save telemetry.
 
@@ -15,7 +15,7 @@ From an extracted Linux release archive, these commands show device details and 
 
 On Windows, run the same subcommands with `.\cmp-ctl.exe`. Use the index shown by `probe`. A read-only probe reports driver and device information and checks the driver interfaces. It can be run from a regular PowerShell.
 
-`status --json` prints one JSON array per sample. CSV includes the Unix timestamp in milliseconds, GPU index, P-state, voltage, core and memory clocks, board power, power limit and GPU temperature. Missing CSV readings have empty fields. With multiple samples the CLI reuses the driver session.
+`status --json` prints one JSON array per sample. CSV includes the Unix timestamp in milliseconds, GPU index, P-state, voltage, core and memory clocks, board power, power limit, GPU temperature, fan percentage, GPU and memory utilization, and active clock-limit reason flags. Missing CSV readings have empty fields. With multiple samples the CLI reuses the driver session.
 
 ## Power, offsets and V/F lock
 
@@ -34,15 +34,15 @@ Use a voltage listed for the selected card. Fractional values such as `718.75` a
 
 ## Curve editor
 
-Open **Curve editor** beside **Graphics V/F point**. Click a point, then drag it vertically or enter a target in MHz. **Flatten right** sets the higher-voltage points to that frequency. A blue vertical line marks a manual V/F lock, and the orange dot shows the latest measured operating point.
+Open **Curve editor** beside **Graphics V/F point**. Click a point, then drag it vertically or enter a target in MHz. Hold **Shift** while dragging to move all points (or the selected range) together. **Flatten left** and **Flatten right** set lower- or higher-voltage points to the selected frequency. Use **Mark range** (or **Ctrl+click**) to select a voltage span, then apply **Shift -15**, **Shift +15**, or **Interpolate** across that span. **Undo** and **Redo** (or **Ctrl+Z** / **Ctrl+Y**) step through draft edits. A blue vertical line shows a manual V/F lock, edited points appear in orange, and the orange dot shows the latest measured operating point. Enable **Show stock** to overlay the zero-delta stock curve.
 
 **Show history** overlays the operating points from the last 60 seconds. Larger and brighter purple dots indicate frequent points. Hover over a dot to see its sample count, its share of samples with both voltage and clock readings, and mean board power when available.
 
 Unedited points follow the driver as it warms up. If a point you edited or the global core offset changes, review the differences. **Keep draft targets** retains your targets against the new readings. **Reload current** discards the draft. **Revert to opening curve** puts the original per-point offsets back into the draft.
 
-- **Test for 30 s** applies and verifies the draft before starting the countdown. To test with the selected voltage locked, enable the checkbox above the button. **Keep** retains the verified settings. When the timer expires or the GUI closes, the separate writer restores the previous offsets and V/F lock. After a timed rollback with the GUI open, the draft remains available.
+- **Test for 15 / 30 / 60 s** applies and verifies the draft before starting the selected countdown. To test with the selected voltage locked, enable the checkbox beside the duration selector. **Keep** retains the verified settings. When the timer expires or the GUI closes, the separate writer restores the previous offsets and V/F lock. After a timed rollback with the GUI open, the draft remains available.
 - **Apply curve** writes the edited points and verifies the boost table and edited frequencies. A failed write or readback triggers an attempt to restore the previous table.
-- **Curve preset** saves a draft or loads per-point offsets from JSON. Saving requires a new file. The CLI uses the same format, which records slot, voltage in µV, frequency in kHz, and offset in kHz. It requires a matching voltage grid.
+- **Curve preset** saves a draft or loads per-point offsets from JSON through the **Save as…** and **Open…** file dialogs, or through the path field (**Save draft** requires a new file). The CLI uses the same format, which records slot, voltage in µV, frequency in kHz, and offset in kHz. It requires a matching voltage grid.
 
 ```sh
 ./cmp-ctl -i 0 vf-points --json > before.json
@@ -55,26 +55,28 @@ sudo ./cmp-ctl -i 0 curve-apply before.json
 
 ## Named profiles
 
-Under **Named profiles**, enter a new name and click **Save current**. The saved profile contains the exact power limit in milliwatts, both global offsets, the curve offsets, and the V/F lock. Apply or keep any curve draft you want to include before saving. Use **Preview / apply…** to see the settings that will change and the number of curve offsets affected. Set NVML clock bounds through **Tuning profile** or an INI preset.
+Under **Named profiles**, enter a new name and click **Save current**. The saved profile contains the exact power limit in milliwatts, both global offsets, the curve offsets, the V/F lock, and optional NVML graphics clock bounds (written as profile version 2; version 1 files remain supported). Apply or keep any curve draft you want to include before saving. Use **Preview / apply…** to see the settings that will change and the number of curve offsets affected. **Update…** overwrites the selected profile with current GPU settings after confirmation, and **Rename…** renames the saved file on disk.
 
 Profile names have 1–64 characters. Use lowercase letters, digits, hyphens and underscores, starting with a letter or digit. Reserved device names are rejected. The default directory is `${XDG_CONFIG_HOME:-$HOME/.config}/cmp-voltage/profiles` on Linux and `%LOCALAPPDATA%\cmp-voltage\profiles` on Windows. **Delete…** asks for confirmation before removing the selected file. **Refresh** reloads the list from disk.
 
 ```sh
 ./cmp-ctl -i 0 profile save quiet-gaming
+./cmp-ctl -i 0 profile save quiet-gaming --overwrite --clock-max 1500
 ./cmp-ctl profile list
 ./cmp-ctl -i 0 profile show quiet-gaming
 sudo ./cmp-ctl -i 0 profile --directory "${XDG_CONFIG_HOME:-$HOME/.config}/cmp-voltage/profiles" apply quiet-gaming
-./cmp-ctl profile delete quiet-gaming
+./cmp-ctl profile rename quiet-gaming silent-gaming
+./cmp-ctl profile delete silent-gaming
 ```
 
-Use `--directory` when elevating into a different account so the CLI can find the original user's profiles. On Windows, use `.\cmp-ctl.exe -i 0 profile apply quiet-gaming` in an administrator PowerShell. Choose one GPU with `-i` for profile capture, preview and apply. `profile list` and `profile delete` operate on the saved files and require no GPU.
+Use `--directory` when elevating into a different account so the CLI can find the original user's profiles. On Windows, use `.\cmp-ctl.exe -i 0 profile apply quiet-gaming` in an administrator PowerShell. Choose one GPU with `-i` for profile capture, preview and apply. `profile list`, `profile rename` and `profile delete` operate on the saved files and require no GPU.
 
 ## Apply a named profile at startup
 
 Select the card and a saved profile in the GUI. Click **Set startup profile…**, review the preview and approve the administrator prompt.
 
-- On Linux, the systemd service `cmp-voltage-startup.service` applies the copy at boot. Check its output with `journalctl -b -u cmp-voltage-startup.service`. If you use an INI service on the same card, disable that service before setting a named startup profile.
-- On Windows, Task Scheduler runs the copy at sign-in under the same administrator account that confirmed UAC. The task name starts with `CMP Voltage Startup`. The desktop GUI can stay closed on both systems.
+- On Linux, the systemd service `cmp-voltage-startup.service` applies the copy at boot and after resume from suspend or hibernation (`suspend.target`, `hibernate.target`, `hybrid-sleep.target`, `suspend-then-hibernate.target`). Check its output with `journalctl -b -u cmp-voltage-startup.service`. If you use an INI service on the same card, disable that service before setting a named startup profile.
+- On Windows, Task Scheduler runs the copy at sign-in and after resume from sleep (`Microsoft-Windows-Power-Troubleshooter`, Event ID 1) under the same administrator account that confirmed UAC. The task name starts with `CMP Voltage Startup`. The desktop GUI can stay closed on both systems.
 
 Linux stores one system-wide selection. Windows stores one selection per account. The installed copy is tied to the card's PCI address, so the driver can assign a different index at the next boot. The helper waits for the card and driver interfaces to become ready. Run **Set startup profile…** again to replace the installed copy or update the startup helper after a new build.
 
