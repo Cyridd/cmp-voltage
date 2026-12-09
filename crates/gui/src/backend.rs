@@ -119,24 +119,40 @@ pub fn trial(
     Ok(rx)
 }
 
-pub fn save_profile(
-    ctx: Context,
-    directory: std::path::PathBuf,
-    name: String,
-    index: u32,
-    pci: String,
-) -> Result<Receiver<WriteEvent>, String> {
+pub struct SaveProfileRequest {
+    pub directory: std::path::PathBuf,
+    pub name: String,
+    pub index: u32,
+    pub pci: String,
+    pub overwrite: bool,
+    pub clock_min_mhz: Option<i32>,
+    pub clock_max_mhz: Option<i32>,
+}
+
+pub fn save_profile(ctx: Context, req: SaveProfileRequest) -> Result<Receiver<WriteEvent>, String> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("cmp-profile-save".into())
         .spawn(move || {
             let result = cmp_driver::profile_gpu(cmp_driver::Target {
-                index: Some(index),
-                pci: Some(&pci),
+                index: Some(req.index),
+                pci: Some(&req.pci),
             })
-            .and_then(|gpu| cmp_driver::NamedProfile::capture(&gpu))
-            .and_then(|profile| cmp_driver::save_named_profile(&directory, &name, &profile))
-            .map(|()| Completion::SavedProfile(name));
+            .and_then(|gpu| {
+                cmp_driver::NamedProfile::capture_with_clocks(
+                    &gpu,
+                    req.clock_min_mhz,
+                    req.clock_max_mhz,
+                )
+            })
+            .and_then(|profile| {
+                if req.overwrite {
+                    cmp_driver::save_named_profile_overwrite(&req.directory, &req.name, &profile)
+                } else {
+                    cmp_driver::save_named_profile(&req.directory, &req.name, &profile)
+                }
+            })
+            .map(|()| Completion::SavedProfile(req.name));
             let _ = tx.send(WriteEvent::Finished(result));
             ctx.request_repaint();
         })

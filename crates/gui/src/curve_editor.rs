@@ -12,8 +12,13 @@ use std::{
 };
 
 const CURRENT: Color32 = Color32::from_rgb(93, 113, 104);
+const STOCK: Color32 = Color32::from_rgb(154, 165, 160);
 const HISTORY: Color32 = Color32::from_rgb(120, 60, 165);
 const DRAFT: Color32 = Color32::from_rgb(32, 110, 73);
+const EDITED: Color32 = Color32::from_rgb(209, 122, 24);
+const RANGE_FILL: Color32 = Color32::from_rgba_premultiplied(32, 110, 73, 24);
+const MAX_UNDO: usize = 64;
+const TRIAL_PRESETS_SECS: [u64; 3] = [15, 30, 60];
 
 enum Submission {
     Writing,
@@ -30,10 +35,17 @@ pub(crate) struct Editor {
     base: Vec<CurvePoint>,
     draft: Vec<u32>,
     selected: usize,
+    range_anchor: Option<usize>,
+    undo_stack: Vec<Vec<u32>>,
+    redo_stack: Vec<Vec<u32>>,
+    drag_snapshot: Option<Vec<u32>>,
+    drag_start_khz: Option<u32>,
     base_core_offset_mhz: Option<i32>,
     submission: Option<Submission>,
     show_history: bool,
+    show_stock: bool,
     lock_for_test: bool,
+    trial_secs: u64,
     readback_notice: bool,
     preset_path: String,
     file_message: String,
@@ -56,10 +68,17 @@ impl Editor {
                 .unwrap_or_default(),
             base: points,
             selected,
+            range_anchor: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            drag_snapshot: None,
+            drag_start_khz: None,
             base_core_offset_mhz: g.core_offset.as_ref().map(|o| o.current),
             submission: None,
             show_history: false,
+            show_stock: false,
             lock_for_test: false,
+            trial_secs: cmp_driver::DEFAULT_TRIAL_SECS,
             readback_notice: false,
             preset_path: "curve.json".into(),
             file_message: String::new(),
@@ -87,9 +106,118 @@ impl Editor {
         self.base = points.to_vec();
         self.draft = points.iter().map(|p| p.clock_khz).collect();
         self.selected = self.selected.min(points.len().saturating_sub(1));
+        self.range_anchor = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.drag_snapshot = None;
+        self.drag_start_khz = None;
         self.base_core_offset_mhz = core;
         self.submission = None;
         self.readback_notice = false;
+    }
+
+    fn record_undo(&mut self, before: Vec<u32>) {
+        if before == self.draft {
+            return;
+        }
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(before);
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            let current = std::mem::replace(&mut self.draft, prev);
+            self.redo_stack.push(current);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo_stack.pop() {
+            let current = std::mem::replace(&mut self.draft, next);
+            self.undo_stack.push(current);
+        }
+    }
+
+    fn selected_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.range_anchor?;
+        if anchor < self.base.len() && self.selected < self.base.len() {
+            Some((anchor.min(self.selected), anchor.max(self.selected)))
+        } else {
+            None
+        }
+    }
+
+    fn clamp_slot(&self, slot: usize, target_khz: i64, limit: Option<&cmp_driver::Offset>) -> u32 {
+        let p = self.base[slot];
+        if let Some(limit) = limit {
+            let zero = i64::from(p.clock_khz) - i64::from(p.delta_khz);
+            let lo = (zero + i64::from(limit.minimum) * 1000).max(1);
+            let hi = (zero + i64::from(limit.maximum) * 1000).max(lo);
+            target_khz.clamp(lo, hi) as u32
+        } else {
+            target_khz.clamp(1, i64::from(u32::MAX)) as u32
+        }
+    }
+
+    fn shift_points(&mut self, delta_khz: i64, limit: Option<&cmp_driver::Offset>) {
+        if self.draft.is_empty() {
+            return;
+        }
+        let before = self.draft.clone();
+        let (lo, hi) = self.selected_range().unwrap_or((0, self.draft.len() - 1));
+        for i in lo..=hi {
+            let next = i64::from(self.draft[i]) + delta_khz;
+            self.draft[i] = self.clamp_slot(i, next, limit);
+        }
+        self.record_undo(before);
+    }
+
+    fn flatten_left(&mut self) {
+        if self.draft.is_empty() {
+            return;
+        }
+        let before = self.draft.clone();
+        let level = self.draft[self.selected];
+        self.draft[..=self.selected].fill(level);
+        self.record_undo(before);
+    }
+
+    fn flatten_right(&mut self) {
+        if self.draft.is_empty() {
+            return;
+        }
+        let before = self.draft.clone();
+        let level = self.draft[self.selected];
+        self.draft[self.selected..].fill(level);
+        self.record_undo(before);
+    }
+
+    fn interpolate_range(&mut self, limit: Option<&cmp_driver::Offset>) {
+        let Some((lo, hi)) = self.selected_range() else {
+            return;
+        };
+        if hi <= lo + 1 {
+            return;
+        }
+        let before = self.draft.clone();
+        let v_lo = f64::from(self.base[lo].voltage_uv.get());
+        let v_hi = f64::from(self.base[hi].voltage_uv.get());
+        let span = v_hi - v_lo;
+        if span <= 0.0 {
+            return;
+        }
+        let f_lo = f64::from(self.draft[lo]);
+        let f_hi = f64::from(self.draft[hi]);
+        for i in (lo + 1)..hi {
+            let t = (f64::from(self.base[i].voltage_uv.get()) - v_lo) / span;
+            let interp = f_lo + (f_hi - f_lo) * t;
+            let snapped = ((interp / 15_000.0).round() * 15_000.0) as i64;
+            self.draft[i] = self.clamp_slot(i, snapped, limit);
+        }
+        self.record_undo(before);
     }
 
     pub(crate) fn trial_restored(&mut self) {
@@ -203,6 +331,7 @@ impl Editor {
             .id("vf-curve-editor".into())
             .open(&mut open)
             .default_width(640.0)
+            .default_height(560.0)
             .min_width(345.0)
             .resizable(true)
             .show(ctx, |ui| {
@@ -222,6 +351,26 @@ impl Editor {
                     }
                     return;
                 }
+                if writable && !ctx.wants_keyboard_input() {
+                    if ctx.input_mut(|i| {
+                        i.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                            egui::Key::Z,
+                        )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::Y,
+                        ))
+                    }) {
+                        self.redo();
+                    } else if ctx.input_mut(|i| {
+                        i.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::Z,
+                        ))
+                    }) {
+                        self.undo();
+                    }
+                }
                 self.graph(ui, g, &live, history, writable);
                 ui.horizontal_wrapped(|ui| {
                     if !self.opening.is_empty() && self.opening != live {
@@ -229,6 +378,9 @@ impl Editor {
                     }
                     ui.colored_label(CURRENT, "Current curve");
                     ui.colored_label(DRAFT, "Draft");
+                    ui.colored_label(EDITED, "Edited");
+                    ui.checkbox(&mut self.show_stock, egui::RichText::new("Show stock").color(STOCK))
+                        .on_hover_text("Show zero-delta stock curve (current frequency minus per-point offset)");
                     ui.checkbox(&mut self.show_history, egui::RichText::new("Show history").color(HISTORY))
                         .on_hover_text("Hover over a purple point for sample counts and mean power over the last 60 seconds");
                 });
@@ -239,9 +391,14 @@ impl Editor {
                     {
                         self.selected -= 1;
                     }
+                    let sel = self.base[self.selected];
+                    let draft_delta_mhz = sel
+                        .at_frequency(self.draft[self.selected])
+                        .map(|p| f64::from(p.delta_khz) / 1000.0)
+                        .unwrap_or(f64::from(sel.delta_khz) / 1000.0);
                     ui.label(format!(
-                        "Edit point  {} mV",
-                        f64::from(self.base[self.selected].voltage_uv.get()) / 1000.0
+                        "Edit point  {} mV ({draft_delta_mhz:+.0} MHz)",
+                        f64::from(sel.voltage_uv.get()) / 1000.0
                     ));
                     if ui
                         .add_enabled(self.selected + 1 < self.base.len(), egui::Button::new("▶"))
@@ -260,25 +417,91 @@ impl Editor {
                                 ..=(zero + f64::from(o.maximum)).max(1.0)
                         })
                         .unwrap_or(1.0..=f64::from(u32::MAX) / 1000.0);
+                    let drag_resp = ui.add_enabled(
+                        writable,
+                        egui::DragValue::new(&mut mhz)
+                            .speed(15.0)
+                            .clamp_existing_to_range(false)
+                            .range(limit)
+                            .suffix(" MHz"),
+                    );
+                    if drag_resp.changed() {
+                        let next = (mhz * 1000.0).round() as u32;
+                        if next != self.draft[self.selected] {
+                            let before = self.draft.clone();
+                            self.draft[self.selected] = next;
+                            self.record_undo(before);
+                        }
+                    }
                     if ui
-                        .add_enabled(
-                            writable,
-                            egui::DragValue::new(&mut mhz)
-                                .speed(15.0)
-                                .clamp_existing_to_range(false)
-                                .range(limit)
-                                .suffix(" MHz"),
-                        )
-                        .changed()
+                        .add_enabled(writable, egui::Button::new("Flatten left"))
+                        .clicked()
                     {
-                        self.draft[self.selected] = (mhz * 1000.0).round() as u32;
+                        self.flatten_left();
                     }
                     if ui
                         .add_enabled(writable, egui::Button::new("Flatten right"))
                         .clicked()
                     {
-                        let level = self.draft[self.selected];
-                        self.draft[self.selected..].fill(level);
+                        self.flatten_right();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let scope = if let Some((lo, hi)) = self.selected_range() {
+                        format!(
+                            "Range {}–{} mV",
+                            f64::from(self.base[lo].voltage_uv.get()) / 1000.0,
+                            f64::from(self.base[hi].voltage_uv.get()) / 1000.0
+                        )
+                    } else {
+                        "All points".into()
+                    };
+                    ui.weak(scope);
+                    if ui
+                        .add_enabled(writable, egui::Button::new("Shift -15"))
+                        .on_hover_text("Shift the selected range (or entire curve) down by 15 MHz. You can also Shift+drag on the graph.")
+                        .clicked()
+                    {
+                        self.shift_points(-15_000, g.core_offset.as_ref());
+                    }
+                    if ui
+                        .add_enabled(writable, egui::Button::new("Shift +15"))
+                        .on_hover_text("Shift the selected range (or entire curve) up by 15 MHz. You can also Shift+drag on the graph.")
+                        .clicked()
+                    {
+                        self.shift_points(15_000, g.core_offset.as_ref());
+                    }
+                    if ui
+                        .add_enabled(writable, egui::Button::new("Mark range"))
+                        .on_hover_text("Anchor one end of a range at the selected point (or Ctrl+click on the graph)")
+                        .clicked()
+                    {
+                        self.range_anchor = Some(self.selected);
+                    }
+                    let can_interp = self
+                        .selected_range()
+                        .is_some_and(|(lo, hi)| hi > lo + 1);
+                    if ui
+                        .add_enabled(writable && can_interp, egui::Button::new("Interpolate"))
+                        .on_hover_text("Linearly interpolate frequencies between the two ends of the selected range")
+                        .clicked()
+                    {
+                        self.interpolate_range(g.core_offset.as_ref());
+                    }
+                    if self.range_anchor.is_some() && ui.button("Clear range").clicked() {
+                        self.range_anchor = None;
+                    }
+                    if ui
+                        .add_enabled(writable && !self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                        .clicked()
+                    {
+                        self.undo();
+                    }
+                    if ui
+                        .add_enabled(writable && !self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                        .clicked()
+                    {
+                        self.redo();
                     }
                 });
                 let edits = self.edits();
@@ -302,11 +525,25 @@ impl Editor {
                 let valid = writable && range_error.is_none() && !edits.is_empty();
                 let test_voltage = self.base[self.selected].voltage_uv;
                 let test_lock_available = g.vf_points.iter().any(|p| p.voltage_uv == test_voltage);
-                ui.add_enabled_ui(writable && g.vf_writable && (test_lock_available || self.lock_for_test), |ui| {
-                    ui.checkbox(&mut self.lock_for_test, format!(
-                        "Lock to {} mV during test",
-                        f64::from(test_voltage.get()) / 1000.0,
-                    ));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(
+                        writable && g.vf_writable && (test_lock_available || self.lock_for_test),
+                        |ui| {
+                            ui.checkbox(
+                                &mut self.lock_for_test,
+                                format!(
+                                    "Lock to {} mV during test",
+                                    f64::from(test_voltage.get()) / 1000.0,
+                                ),
+                            );
+                        },
+                    );
+                    ui.add_enabled_ui(writable, |ui| {
+                        ui.label("Test duration");
+                        for secs in TRIAL_PRESETS_SECS {
+                            ui.selectable_value(&mut self.trial_secs, secs, format!("{secs} s"));
+                        }
+                    });
                 });
                 ui.horizontal_wrapped(|ui| {
                     let apply = ui.add_enabled(
@@ -316,7 +553,7 @@ impl Editor {
                     let trial = ui.add_enabled(
                         valid && g.vf_writable && g.vf_lock.is_some()
                             && (!self.lock_for_test || test_lock_available),
-                        egui::Button::new("Test for 30 s"),
+                        egui::Button::new(format!("Test for {} s", self.trial_secs)),
                     ).on_hover_text("Restore the previous curve and V/F lock unless you click Keep")
                     .clicked();
                     if apply || trial {
@@ -330,6 +567,7 @@ impl Editor {
                             EditRequest::Test(TrialRequest {
                                 curve,
                                 vf_lock: self.lock_for_test.then_some(VfLock::Manual(test_voltage)),
+                                duration_secs: Some(self.trial_secs),
                             })
                         } else {
                             EditRequest::Apply(curve)
@@ -355,7 +593,11 @@ impl Editor {
                         .clicked()
                     {
                         match cmp_driver::saved_frequencies(&live, &self.opening) {
-                            Ok(targets) => self.draft = targets,
+                            Ok(targets) => {
+                                let before = self.draft.clone();
+                                self.draft = targets;
+                                self.record_undo(before);
+                            }
                             Err(e) => self.file_message = e,
                         }
                     }
@@ -365,8 +607,37 @@ impl Editor {
                         ui.label("JSON file");
                         ui.text_edit_singleline(&mut self.preset_path);
                         if ui
+                            .add_enabled(readable && !stale, egui::Button::new("Save as…"))
+                            .on_hover_text("Choose a file location and save the current draft")
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Curve JSON", &["json"])
+                                .set_file_name("curve.json")
+                                .save_file()
+                        {
+                            self.preset_path = path.display().to_string();
+                            self.file_message = self
+                                .save_to(&path, true)
+                                .map(|()| "Curve preset saved.".to_owned())
+                                .unwrap_or_else(|e| e);
+                        }
+                        if ui
+                            .add_enabled(writable, egui::Button::new("Open…"))
+                            .on_hover_text("Choose a JSON curve file and load it into the draft")
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Curve JSON", &["json"])
+                                .pick_file()
+                        {
+                            self.preset_path = path.display().to_string();
+                            self.file_message = self
+                                .load_from(&path)
+                                .map(|()| "Preset loaded into the draft.".to_owned())
+                                .unwrap_or_else(|e| e);
+                        }
+                        if ui
                             .add_enabled(readable && !stale, egui::Button::new("Save draft"))
-                            .on_hover_text("Save to a new file")
+                            .on_hover_text("Save to a new file at the path above")
                             .clicked()
                         {
                             self.file_message = self
@@ -432,6 +703,7 @@ impl Editor {
             ));
         }
         egui::ScrollArea::vertical()
+            .min_scrolled_height(48.0)
             .max_height(115.0)
             .show(ui, |ui| {
                 for ((old, now), &target) in self.base.iter().zip(live).zip(&self.draft) {
@@ -459,6 +731,9 @@ impl Editor {
     }
 
     fn save(&self) -> Result<(), String> {
+        self.save_to(std::path::Path::new(self.preset_path.trim()), false)
+    }
+    fn save_to(&self, path: &std::path::Path, overwrite: bool) -> Result<(), String> {
         let points = self
             .base
             .iter()
@@ -466,17 +741,29 @@ impl Editor {
             .map(|(p, &target)| p.at_frequency(target))
             .collect::<Result<Vec<_>, _>>()?;
         let json = serde_json::to_vec_pretty(&points).map_err(|e| e.to_string())?;
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(self.preset_path.trim())
+        let mut options = OpenOptions::new();
+        options.write(true);
+        if overwrite {
+            options.create(true).truncate(true);
+        } else {
+            options.create_new(true);
+        }
+        let mut file = options
+            .open(path)
             .map_err(|e| format!("Could not create preset: {e}"))?;
         file.write_all(&json).map_err(|e| e.to_string())
     }
     fn load(&mut self) -> Result<(), String> {
-        let file = File::open(self.preset_path.trim()).map_err(|e| e.to_string())?;
+        let path = std::path::PathBuf::from(self.preset_path.trim());
+        self.load_from(&path)
+    }
+    fn load_from(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
         let saved: Vec<CurvePoint> = serde_json::from_reader(file).map_err(|e| e.to_string())?;
-        self.draft = cmp_driver::saved_frequencies(&self.base, &saved)?;
+        let next = cmp_driver::saved_frequencies(&self.base, &saved)?;
+        let before = self.draft.clone();
+        self.draft = next;
+        self.record_undo(before);
         Ok(())
     }
 
@@ -574,6 +861,7 @@ impl Editor {
                 })
                 .map(|(i, _)| i)
         };
+        let modifiers = ui.input(|i| i.modifiers);
         if response.clicked() || response.drag_started() {
             let pos = if response.drag_started() {
                 ui.input(|i| i.pointer.press_origin())
@@ -584,7 +872,14 @@ impl Editor {
                 && rect.contains(pos)
                 && let Some(i) = nearest(pos)
             {
+                if response.clicked() && modifiers.command {
+                    self.range_anchor = Some(self.selected);
+                }
                 self.selected = i;
+                if response.drag_started() && writable {
+                    self.drag_snapshot = Some(self.draft.clone());
+                    self.drag_start_khz = Some(self.draft[self.selected]);
+                }
             }
         }
         if writable
@@ -597,18 +892,50 @@ impl Editor {
         {
             let requested =
                 ((rect.bottom() - pos.y) / rect.height() * ymax / 15000.).round() * 15000.;
-            let p = self.base[self.selected];
-            let zero = i64::from(p.clock_khz) - i64::from(p.delta_khz);
-            let lo = (zero + i64::from(limit.minimum) * 1000).max(1);
-            let hi = (zero + i64::from(limit.maximum) * 1000).max(lo);
-            self.draft[self.selected] = (requested as i64).clamp(lo, hi) as u32;
+            if modifiers.shift
+                && let (Some(snapshot), Some(start_khz)) =
+                    (&self.drag_snapshot, self.drag_start_khz)
+            {
+                let delta = requested as i64 - i64::from(start_khz);
+                let (lo, hi) = self.selected_range().unwrap_or((0, self.draft.len() - 1));
+                for i in lo..=hi {
+                    self.draft[i] = self.clamp_slot(i, i64::from(snapshot[i]) + delta, Some(limit));
+                }
+            } else {
+                self.draft[self.selected] =
+                    self.clamp_slot(self.selected, requested as i64, Some(limit));
+            }
+        }
+        if response.drag_stopped()
+            && let Some(before) = self.drag_snapshot.take()
+        {
+            self.drag_start_khz = None;
+            self.record_undo(before);
         }
         let lines = paint.with_clip_rect(rect.expand(4.));
+        if let Some((lo, hi)) = self.selected_range() {
+            let x0 = xy(self.base[lo].voltage_uv.get() as f32, 0.).x;
+            let x1 = xy(self.base[hi].voltage_uv.get() as f32, 0.).x;
+            let highlight = Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom()));
+            lines.rect_filled(highlight, 0.0, RANGE_FILL);
+        }
         if let Some(VfLock::Manual(uv)) = g.vf_lock {
             let x = xy(uv.get() as f32, 0.).x;
             if rect.x_range().contains(x) {
                 lines.vline(x, rect.y_range(), Stroke::new(1.5_f32, LOCK));
             }
+        }
+        if self.show_stock {
+            lines.add(egui::Shape::line(
+                self.base
+                    .iter()
+                    .map(|p| {
+                        let stock = (i64::from(p.clock_khz) - i64::from(p.delta_khz)).max(0);
+                        xy(p.voltage_uv.get() as f32, stock as f32)
+                    })
+                    .collect(),
+                Stroke::new(1.5_f32, STOCK),
+            ));
         }
         if !self.opening.is_empty() && self.opening != live {
             lines.add(egui::Shape::line(
@@ -635,8 +962,12 @@ impl Editor {
             draft.clone(),
             Stroke::new(1.3_f32, DRAFT),
         ));
-        for pos in &draft {
-            lines.circle_filled(*pos, 1.7, DRAFT);
+        for ((pos, base), &target) in draft.iter().zip(&self.base).zip(&self.draft) {
+            if base.clock_khz != target {
+                lines.circle_filled(*pos, 3.2, EDITED);
+            } else {
+                lines.circle_filled(*pos, 1.7, DRAFT);
+            }
         }
         if !bins.is_empty() {
             let total: usize = bins.values().map(|bin| bin.count).sum();
@@ -1038,5 +1369,50 @@ mod tests {
             undo.edits.iter().map(|e| e.target_khz).collect::<Vec<_>>(),
             [1380000, 1395000]
         );
+    }
+
+    #[test]
+    fn group_operations_interpolate_undo_redo_and_trial_duration() {
+        let ctx = Context::default();
+        let mut gpu = editable_gpu();
+        gpu.vf_writable = true;
+        gpu.vf_lock = Some(VfLock::Auto);
+        let mut editor = Editor::new(&gpu);
+
+        // Shift entire curve up by 15 MHz, then undo and redo.
+        editor.shift_points(15_000, gpu.core_offset.as_ref());
+        assert_eq!(editor.draft, [1365000, 1380000, 1395000, 1410000]);
+        editor.undo();
+        assert_eq!(editor.draft, [1350000, 1365000, 1380000, 1395000]);
+        editor.redo();
+        assert_eq!(editor.draft, [1365000, 1380000, 1395000, 1410000]);
+
+        // Flatten left from index 2.
+        editor.selected = 2;
+        editor.flatten_left();
+        assert_eq!(editor.draft, [1395000, 1395000, 1395000, 1410000]);
+
+        // Linear interpolation between index 0 (1350 MHz) and index 3 (1440 MHz).
+        editor.draft = vec![1350000, 1350000, 1350000, 1440000];
+        editor.range_anchor = Some(0);
+        editor.selected = 3;
+        editor.interpolate_range(gpu.core_offset.as_ref());
+        assert_eq!(editor.draft, [1350000, 1380000, 1410000, 1440000]);
+
+        // Shift only the selected range [1..=2].
+        editor.range_anchor = Some(1);
+        editor.selected = 2;
+        editor.shift_points(-15_000, gpu.core_offset.as_ref());
+        assert_eq!(editor.draft, [1350000, 1365000, 1395000, 1440000]);
+
+        // Selecting 60 s updates the Test button and TrialRequest duration.
+        frame(&ctx, &mut editor, &gpu, vec![]);
+        assert!(click(&ctx, &mut editor, &gpu, "60 s").is_none());
+        let Some(EditRequest::Test(request)) =
+            click_request(&ctx, &mut editor, &gpu, "Test for 60 s")
+        else {
+            panic!("Test for 60 s did not submit the draft");
+        };
+        assert_eq!(request.duration_secs, Some(60));
     }
 }

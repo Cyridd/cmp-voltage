@@ -122,18 +122,9 @@ impl App {
                                 self.editor(ui, gpu.as_ref());
                             });
                             ui.add_enabled_ui(self.write.is_none(), |ui| {
-                                if let Some((directory, name)) =
-                                    self.named_profiles.show(ui, gpu.as_ref())
-                                    && let Some(g) = &gpu
-                                {
+                                if let Some(req) = self.named_profiles.show(ui, gpu.as_ref()) {
                                     self.start_worker(
-                                        crate::backend::save_profile(
-                                            ctx.clone(),
-                                            directory,
-                                            name,
-                                            g.index,
-                                            g.pci.clone(),
-                                        ),
+                                        crate::backend::save_profile(ctx.clone(), req),
                                         "Reading the current GPU settings…",
                                     );
                                 }
@@ -178,6 +169,12 @@ impl App {
             match self.named_profiles.confirm(ctx, gpu.as_ref()) {
                 Some(crate::profile_view::Action::Apply(request)) => {
                     self.start_write(ctx, WriteRequest::Named(request));
+                }
+                Some(crate::profile_view::Action::Save(request)) => {
+                    self.start_worker(
+                        crate::backend::save_profile(ctx.clone(), request),
+                        "Reading the current GPU settings…",
+                    );
                 }
                 Some(crate::profile_view::Action::Startup(request)) => {
                     self.start_worker(
@@ -464,6 +461,11 @@ fn metrics(ui: &mut Ui, gpu: Option<&Gpu>) {
         .map(|v| format!("{:.1} W limit", f64::from(v) / 1000.0));
     let clock = |mhz: Option<u32>| mhz.map(|v| format!("{v} MHz"));
     let offset = |o: &cmp_driver::Offset| format!("VF offset {:+} MHz", o.current);
+    let temp = gpu.and_then(|g| g.temperature_c).map(|v| format!("{v} °C"));
+    let fan = gpu
+        .and_then(|g| g.fan_percent)
+        .map(|v| format!("Fan {v}%"))
+        .or_else(|| gpu.map(|_| "Fan —".into()));
     let metrics = [
         ("Board power", power, limit),
         (
@@ -476,19 +478,52 @@ fn metrics(ui: &mut Ui, gpu: Option<&Gpu>) {
             clock(gpu.and_then(|g| g.mem_mhz)),
             gpu.and_then(|g| g.mem_offset.as_ref()).map(offset),
         ),
+        ("Temperature", temp, fan),
     ];
-    ui.columns(3, |cols| {
-        for (ui, (title, value, detail)) in cols.iter_mut().zip(metrics) {
-            card(10).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(RichText::new(title).size(13.0).color(MUTED));
-                ui.label(
-                    RichText::new(value.as_deref().unwrap_or("—"))
-                        .size(21.0)
-                        .strong(),
-                );
-                hint(ui, detail.unwrap_or_default());
-            });
+    let ncols = if ui.available_width() < 640.0 { 2 } else { 4 };
+    for row in metrics.chunks(ncols) {
+        ui.columns(ncols, |cols| {
+            for (ui, (title, value, detail)) in cols.iter_mut().zip(row) {
+                card(10).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new(*title).size(13.0).color(MUTED));
+                    ui.label(
+                        RichText::new(value.as_deref().unwrap_or("—"))
+                            .size(21.0)
+                            .strong(),
+                    );
+                    hint(ui, detail.as_deref().unwrap_or_default());
+                });
+            }
+        });
+        if ncols < metrics.len() {
+            ui.add_space(4.0);
         }
-    });
+    }
+    if let Some(g) = gpu {
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            let gpu_util = g
+                .gpu_util_percent
+                .map_or_else(|| "—".into(), |v| format!("{v}%"));
+            let mem_util = g
+                .mem_util_percent
+                .map_or_else(|| "—".into(), |v| format!("{v}%"));
+            hint(ui, format!("Load  GPU {gpu_util} · Mem {mem_util}"));
+            ui.add_space(10.0);
+            let labels = g.active_throttle_labels();
+            match g.throttle_reasons {
+                None => hint(ui, "Clock limits  —"),
+                Some(0) => hint(ui, "Clock limits  None"),
+                Some(_) if labels.as_slice() == ["Idle"] => hint(ui, "Clock limits  Idle"),
+                Some(_) if !labels.is_empty() => {
+                    ui.colored_label(
+                        LIVE,
+                        RichText::new(format!("Clock limits  {}", labels.join(" · "))).size(12.0),
+                    );
+                }
+                Some(mask) => hint(ui, format!("Clock limits  0x{mask:x}")),
+            }
+        });
+    }
 }

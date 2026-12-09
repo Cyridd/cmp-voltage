@@ -36,7 +36,7 @@ fn exchange(
     on_started: impl FnOnce(TrialControl) -> bool,
 ) -> Result<Completion, String> {
     match receive(&mut output)? {
-        Message::Started { remaining_ms } if remaining_ms <= 30_000 => {
+        Message::Started { remaining_ms } if remaining_ms <= cmp_driver::MAX_TRIAL_SECS * 1000 => {
             let control = TrialControl {
                 deadline: Instant::now() + Duration::from_millis(remaining_ms),
                 input: Box::new(input),
