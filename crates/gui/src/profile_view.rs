@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{
     backend::SaveProfileRequest,
-    startup::{self, Change, Selection, Startup},
+    startup::{self, Change, Selection, Startup, StartupOp},
 };
 use cmp_driver::{
     Gpu, NamedRequest, delete_named_profile, load_named_profile, named_profile_dir,
@@ -25,7 +25,7 @@ enum Pending {
         new_name: String,
     },
     Delete(String),
-    Startup(Option<Selection>),
+    Startup(StartupOp),
 }
 
 pub enum Action {
@@ -45,7 +45,7 @@ pub struct Profiles {
     pending: Option<Pending>,
     error: Option<String>,
     startup: Option<Startup>,
-    active: Option<Selection>,
+    active: Vec<Selection>,
     startup_error: Option<String>,
 }
 
@@ -93,10 +93,22 @@ impl Profiles {
         if let Some(e) = &self.startup_error {
             return Err(e.clone());
         }
-        Ok(match &self.active {
-            Some(selection) => format!("{} will apply {}.", selection.name, startup::WHEN),
-            None => "Startup profile disabled.".into(),
+        Ok(match self.active.as_slice() {
+            [] => "Startup profile disabled.".into(),
+            [only] => format!("{} will apply {}.", only.name, startup::WHEN),
+            many => format!(
+                "{} startup profiles active ({}).",
+                many.len(),
+                startup::WHEN
+            ),
         })
+    }
+
+    fn active_for(&self, gpu: Option<&Gpu>) -> Option<&Selection> {
+        let gpu = gpu?;
+        self.active
+            .iter()
+            .find(|s| s.pci.eq_ignore_ascii_case(&gpu.pci))
     }
 
     fn refresh(&mut self) {
@@ -290,8 +302,18 @@ impl Profiles {
                 );
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(self.active.as_ref().map_or_else(
-                    || "Startup profile disabled".into(),
+                let current_active = self.active_for(gpu).cloned();
+                ui.label(current_active.as_ref().map_or_else(
+                    || {
+                        if self.active.is_empty() {
+                            "Startup profile disabled".into()
+                        } else {
+                            format!(
+                                "No startup profile for this GPU ({} configured)",
+                                self.active.len()
+                            )
+                        }
+                    },
                     |selection| {
                         format!(
                             "{} applies {} · PCI {}",
@@ -310,23 +332,48 @@ impl Profiles {
                     && let Some(gpu) = gpu
                 {
                     match self.select_for(gpu) {
-                        Ok(selection) => self.pending = Some(Pending::Startup(Some(selection))),
+                        Ok(selection) => {
+                            self.pending = Some(Pending::Startup(StartupOp::Set(selection)));
+                        }
                         Err(e) => self.error = Some(e),
                     }
+                }
+                if let Some(sel) = current_active
+                    && ui
+                        .add_enabled(
+                            self.startup.is_some(),
+                            egui::Button::new("Disable for GPU…"),
+                        )
+                        .clicked()
+                {
+                    self.pending = Some(Pending::Startup(StartupOp::RemovePci(sel.pci.clone())));
                 }
                 if ui
                     .add_enabled(
                         self.startup.is_some()
-                            && (self.active.is_some() || self.startup_error.is_some()),
-                        egui::Button::new("Disable startup…"),
+                            && (!self.active.is_empty() || self.startup_error.is_some()),
+                        egui::Button::new(if self.active.len() > 1 {
+                            "Disable all startup…"
+                        } else {
+                            "Disable startup…"
+                        }),
                     )
                     .clicked()
                 {
-                    self.pending = Some(Pending::Startup(None));
+                    self.pending = Some(Pending::Startup(StartupOp::DisableAll));
                 }
             });
+            if self.active.len() > 1 {
+                let summary = self
+                    .active
+                    .iter()
+                    .map(|s| format!("{} ({})", s.name, s.pci))
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                ui.weak(format!("Configured GPUs: {summary}"));
+            }
             for error in [&self.error, &self.startup_error].into_iter().flatten() {
-                ui.colored_label(crate::view::ERROR, error);
+                ui.colored_label(crate::view::error_color(ui.visuals().dark_mode), error);
             }
         });
         save
@@ -405,7 +452,7 @@ impl Profiles {
                 if clock_min_mhz.is_some() || clock_max_mhz.is_some() {
                     text.push_str("\nIncludes the specified graphics clock lock bounds.");
                 }
-                if self.active.as_ref().is_some_and(|p| p.name == *name) {
+                if self.active.iter().any(|p| p.name == *name) {
                     text.push_str(
                         "\nThe installed startup copy is not updated automatically; run Set startup profile again if needed.",
                     );
@@ -414,22 +461,22 @@ impl Profiles {
             }
             Pending::Rename { .. } => unreachable!(),
             Pending::Delete(name) => {
-                let text = if self.active.as_ref().is_some_and(|p| p.name == *name) {
+                let text = if self.active.iter().any(|p| p.name == *name) {
                     "The installed startup copy remains active. Use Disable startup to remove it."
                 } else {
                     "This removes the saved profile from disk."
                 };
                 (format!("Delete {name}?"), Ok(text.into()), "Delete profile")
             }
-            Pending::Startup(Some(selection)) => {
+            Pending::Startup(StartupOp::Set(selection)) => {
                 let Some(gpu) = gpu.filter(|g| g.pci == selection.pci) else {
                     self.pending = None;
                     return None;
                 };
                 let details = selection.profile.preview(gpu).map(|preview| {
                     format!(
-                        "Install a copy for GPU {}. Administrator approval is required.\n\n{preview}",
-                        gpu.index
+                        "Install a copy for GPU {} (PCI {}). Administrator approval is required.\n\n{preview}",
+                        gpu.index, gpu.pci
                     )
                 });
                 (
@@ -438,10 +485,15 @@ impl Profiles {
                     "Set startup profile",
                 )
             }
-            Pending::Startup(None) => (
-                "Disable the startup profile?".into(),
+            Pending::Startup(StartupOp::RemovePci(pci)) => (
+                format!("Disable startup profile for PCI {pci}?"),
+                Ok("Remove the installed startup copy for this GPU. Other configured GPUs remain active.".into()),
+                "Disable for GPU",
+            ),
+            Pending::Startup(StartupOp::DisableAll) => (
+                "Disable all startup profiles?".into(),
                 Ok(format!(
-                    "Remove the installed copy and stop applying it {}.",
+                    "Remove all installed startup copies and stop applying them {}.",
                     startup::WHEN
                 )),
                 "Disable startup",
@@ -455,7 +507,7 @@ impl Profiles {
                     ui.label(summary);
                 }
                 Err(e) => {
-                    ui.colored_label(crate::view::ERROR, e);
+                    ui.colored_label(crate::view::error_color(ui.visuals().dark_mode), e);
                 }
             }
             ui.horizontal(|ui| {
@@ -496,9 +548,7 @@ impl Profiles {
                 clock_max_mhz,
             })),
             Pending::Rename { .. } => None,
-            Pending::Startup(selection) => {
-                Some(Action::Startup(self.startup.as_ref()?.change(selection)))
-            }
+            Pending::Startup(op) => Some(Action::Startup(self.startup.as_ref()?.change(op))),
             Pending::Delete(name) => {
                 let result = delete_named_profile(self.directory.as_ref()?, &name);
                 self.refresh();
