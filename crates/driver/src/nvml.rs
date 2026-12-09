@@ -56,8 +56,25 @@ pub(crate) struct Device {
     pub bus: u32,
     pub slot: u32,
     pub uuid: Option<String>,
+    pub model: String,
 }
-pub(crate) const CMP40: u32 = 0x1f0b10de;
+pub(crate) const SUPPORTED_CMP_HX: &[(u32, &str)] = &[
+    (0x2189_10de, "CMP 30HX"),
+    (0x1f0b_10de, "CMP 40HX"),
+    (0x1e09_10de, "CMP 50HX"),
+    (0x248a_10de, "CMP 70HX"),
+    (0x220d_10de, "CMP 90HX"),
+    (0x2082_10de, "CMP 170HX"),
+    (0x20c2_10de, "CMP 170HX"),
+];
+pub fn cmp_model_name(pci_device_id: u32) -> Option<&'static str> {
+    SUPPORTED_CMP_HX
+        .iter()
+        .find_map(|&(id, name)| (id == pci_device_id).then_some(name))
+}
+pub fn format_pci_id(pci_device_id: u32) -> String {
+    format!("{:04x}:{:04x}", pci_device_id & 0xffff, pci_device_id >> 16)
+}
 pub(crate) const CORE: i32 = 0;
 pub(crate) const MEM: i32 = 2;
 
@@ -117,6 +134,7 @@ exports! {
     version:extern "C" fn(*mut u8,u32)->i32=>"nvmlSystemGetDriverVersion",
     count:extern "C" fn(&mut u32)->i32=>"nvmlDeviceGetCount_v2",
     handle:extern "C" fn(u32,&mut Handle)->i32=>"nvmlDeviceGetHandleByIndex_v2",
+    name:extern "C" fn(Handle,*mut u8,u32)->i32=>"nvmlDeviceGetName",
     pci:extern "C" fn(Handle,&mut Pci)->i32=>"nvmlDeviceGetPciInfo_v3",
     uuid:extern "C" fn(Handle,*mut u8,u32)->i32=>"nvmlDeviceGetUUID",
     state:Scalar=>"nvmlDeviceGetPerformanceState", power:Scalar=>"nvmlDeviceGetPowerUsage",
@@ -202,6 +220,12 @@ impl Nvml {
         Ok(bytes_text(&buf))
     }
     pub fn enumerate(&self) -> Call<Vec<Device>> {
+        self.enumerate_filtered(false)
+    }
+    pub fn enumerate_all(&self) -> Call<Vec<Device>> {
+        self.enumerate_filtered(true)
+    }
+    fn enumerate_filtered(&self, include_unsupported: bool) -> Call<Vec<Device>> {
         let mut count = 0;
         self.check(
             "GPU count",
@@ -224,9 +248,20 @@ impl Nvml {
                 "PCI information",
                 self.api.pci.ok_or_else(|| unavailable("PCI information"))?(h, &mut info),
             )?;
-            if info.id != CMP40 {
-                continue;
-            }
+            let model = match cmp_model_name(info.id) {
+                Some(name) => name.to_owned(),
+                None if include_unsupported => {
+                    let mut buf = [0u8; 96];
+                    if let Some(f) = self.api.name
+                        && f(h, buf.as_mut_ptr(), buf.len() as u32) == 0
+                    {
+                        bytes_text(&buf)
+                    } else {
+                        format!("NVIDIA GPU ({})", format_pci_id(info.id))
+                    }
+                }
+                None => continue,
+            };
             let mut uuid = [0; 96];
             let uuid = if let Some(f) = self.api.uuid {
                 optional(self.check("GPU UUID", f(h, uuid.as_mut_ptr(), uuid.len() as u32)))?
@@ -242,6 +277,7 @@ impl Nvml {
                 bus: info.bus,
                 slot: info.slot,
                 uuid,
+                model,
             });
         }
         Ok(out)

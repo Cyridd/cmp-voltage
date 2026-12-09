@@ -8,7 +8,7 @@ use cmp_driver::{
 use std::{path::PathBuf, process::ExitCode, thread, time::Duration};
 
 #[derive(Parser)]
-#[command(about = "Monitor and tune NVIDIA CMP 40HX cards")]
+#[command(about = "Monitor and tune NVIDIA CMP HX cards")]
 struct Cli {
     #[arg(short = 'i', long)]
     index: Option<u32>,
@@ -21,8 +21,15 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Check installed driver, GPU identity and voltage telemetry without changing settings.
-    Probe,
+    /// Check installed driver, GPU identity, NVAPI interfaces, and telemetry without changing settings.
+    Probe {
+        /// Print structured diagnostic report as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Include all detected NVIDIA GPUs (read-only diagnostic).
+        #[arg(long)]
+        all: bool,
+    },
     /// List the graphics voltage/frequency points reported by NVAPI.
     VfPoints {
         /// Print the V3 graphics rows and current boost-table deltas for one GPU.
@@ -166,7 +173,12 @@ fn run(cli: Cli) -> Result<(), String> {
             "{}",
             cmp_driver::change(target, Operation::Vf(point, None))?
         ),
-        Action::Probe => println!("{}", cmp_driver::probe(target)?),
+        Action::Probe { json: true, all } => println!(
+            "{}",
+            serde_json::to_string_pretty(&cmp_driver::probe_report(target, all)?)
+                .map_err(|e| e.to_string())?
+        ),
+        Action::Probe { json: false, all } => println!("{}", cmp_driver::probe_text(target, all)?),
         Action::List { json } => {
             let ps = presets()?;
             if json {
@@ -199,7 +211,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let mut gpus = monitor.sample()?;
                 gpus.retain(|g| target.index.is_none_or(|index| g.index == index));
                 if gpus.is_empty() {
-                    return Err("No selected CMP 40HX".into());
+                    return Err("No selected CMP HX GPU".into());
                 }
                 if let Some(pci) = target.pci
                     && !gpus[0].pci.eq_ignore_ascii_case(pci)
@@ -263,8 +275,9 @@ fn run(cli: Cli) -> Result<(), String> {
                             }
                         };
                         println!(
-                            "GPU {}: NVIDIA CMP 40HX\n  Core voltage: {} mV ({})\n  P-state: {}\n  Board power: {} W (limit {} W)\n  Temperature / fan: {} C / {}%\n  Utilization (GPU / mem): {}% / {}%\n  Clock limits: {throttle}\n  Core / memory clock: {} / {} MHz\n  Core / memory offset: {} / {} MHz\n  Graphics V/F point: {vf}",
+                            "GPU {}: NVIDIA {}\n  Core voltage: {} mV ({})\n  P-state: {}\n  Board power: {} W (limit {} W)\n  Temperature / fan: {} C / {}%\n  Utilization (GPU / mem): {}% / {}%\n  Clock limits: {throttle}\n  Core / memory clock: {} / {} MHz\n  Core / memory offset: {} / {} MHz\n  Graphics V/F point: {vf}",
                             g.index,
+                            g.model,
                             g.voltage_mv.map_or("n/a".into(), |v| v.to_string()),
                             g.voltage_source,
                             g.pstate

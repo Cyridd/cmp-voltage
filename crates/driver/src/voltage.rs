@@ -311,6 +311,18 @@ impl Nvapi {
     pub fn vf_writable(&self) -> bool {
         self.set_lock.is_some()
     }
+    pub(crate) fn interfaces(&self) -> crate::NvapiInterfaces {
+        crate::NvapiInterfaces {
+            voltage_v1: self.read.is_some(),
+            clock_boost_mask_v1: self.masks.is_some(),
+            vfp_curve_v1: self.curve.is_some(),
+            vfp_curve_v3: self.curve_v3.is_some(),
+            clock_boost_table_v2_get: self.get_table.is_some(),
+            clock_boost_table_v2_set: self.set_table.is_some(),
+            clock_boost_lock_v2_get: self.get_lock.is_some(),
+            clock_boost_lock_v2_set: self.set_lock.is_some(),
+        }
+    }
     pub fn set_vf_lock(&self, rail: Rail, mode: VfLock) -> Result<(), String> {
         let set = self
             .set_lock

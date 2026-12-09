@@ -104,10 +104,16 @@ pub struct Offset {
     pub maximum: i32,
 }
 
+fn default_model() -> String {
+    "CMP 40HX".into()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Gpu {
     pub index: u32,
     pub pci: String,
+    #[serde(default = "default_model")]
+    pub model: String,
     pub pstate: Option<u32>,
     pub draw_mw: Option<u32>,
     pub temperature_c: Option<u32>,

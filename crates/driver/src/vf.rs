@@ -99,7 +99,7 @@ pub fn list_vf_points(target: Target<'_>) -> Result<String, String> {
         }
     }
     if lines.is_empty() {
-        return Err("No selected CMP 40HX".into());
+        return Err("No selected CMP HX GPU".into());
     }
     Ok(lines.join("\n"))
 }

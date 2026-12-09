@@ -373,7 +373,7 @@ fn run(target: Target<'_>, op: Operation, write: bool) -> Result<String, String>
         plans.push((hw, p, curve));
     }
     if plans.is_empty() {
-        return Err("No selected CMP 40HX".into());
+        return Err("No selected CMP HX GPU".into());
     }
     let mut messages = Vec::new();
     for (hw, p, curve) in plans {

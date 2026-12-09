@@ -141,7 +141,7 @@ pub(crate) fn with_card<T>(
     let d = devices
         .iter()
         .find(|d| d.index == index)
-        .ok_or("No selected CMP 40HX")?;
+        .ok_or("No selected CMP HX GPU")?;
     if target.pci.is_some_and(|p| !p.eq_ignore_ascii_case(&d.pci)) {
         return Err("Selected GPU address changed".into());
     }

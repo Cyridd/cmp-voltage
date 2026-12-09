@@ -34,7 +34,8 @@ pub use model::{
     Gpu, LABELS, Offset, Request, Settings, VfRequest, WriteRequest, throttle_reason_labels,
 };
 use nvml::{CORE, Device, MEM, Metric, Nvml, OffsetSpec, optional};
-pub use probe::probe;
+pub use nvml::{cmp_model_name, format_pci_id};
+pub use probe::{GpuProbe, NvapiInterfaces, ProbeReport, probe, probe_report, probe_text};
 pub use profiles::{profiles, read_profiles};
 use std::time::{Duration, Instant};
 pub use tuning::{Operation, Target, change, description, write_request};
@@ -102,7 +103,7 @@ impl Session {
     fn sample(&mut self) -> Result<Vec<Gpu>, String> {
         let devices = self.nvml.enumerate()?;
         if devices.is_empty() {
-            return Err("No CMP 40HX (10de:1f0b) detected.".into());
+            return Err("No supported NVIDIA CMP HX GPU detected.".into());
         }
         if self.topology != devices || self.rebind_after.is_some_and(|t| Instant::now() >= t) {
             if self.rebind_after.is_some() {
@@ -201,6 +202,7 @@ impl Session {
                 vf_points: b.curve.as_ref().cloned().unwrap_or_default(),
                 index: d.index,
                 pci: d.pci.clone(),
+                model: d.model.clone(),
                 pstate: optional(n.scalar(d.h, Metric::State))?,
                 temperature_c: n.temperature(d.h),
                 fan_percent: n.fan_speed(d.h),

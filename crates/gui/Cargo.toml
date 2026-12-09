@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
 license = "GPL-3.0-or-later"
-description = "Desktop monitor and tuning controls for NVIDIA CMP 40HX"
+description = "Desktop monitor and tuning controls for NVIDIA CMP HX"
 publish = false
 
 [dependencies]

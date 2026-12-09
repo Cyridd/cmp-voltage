@@ -223,7 +223,7 @@ pub fn profile_gpu(target: Target<'_>) -> Result<Gpu, String> {
         .sample()?
         .into_iter()
         .find(|g| g.index == index)
-        .ok_or("No selected CMP 40HX")?;
+        .ok_or("No selected CMP HX GPU")?;
     if target
         .pci
         .is_some_and(|p| !p.eq_ignore_ascii_case(&gpu.pci))
