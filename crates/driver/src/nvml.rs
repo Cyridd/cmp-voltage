@@ -61,6 +61,8 @@ pub(crate) struct Device {
 pub(crate) const SUPPORTED_CMP_HX: &[(u32, &str)] = &[
     (0x2189_10de, "CMP 30HX"),
     (0x1f0b_10de, "CMP 40HX"),
+    (0x1f06_10de, "RTX 2060 Super"),
+    (0x1f07_10de, "RTX 2070"),
     (0x1e09_10de, "CMP 50HX"),
     (0x248a_10de, "CMP 70HX"),
     (0x220d_10de, "CMP 90HX"),
