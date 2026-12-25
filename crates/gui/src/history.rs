@@ -25,9 +25,7 @@ pub(crate) struct OperatingPointStats {
 
 impl OperatingPointStats {
     pub fn mean_watts(&self) -> Option<f64> {
-        (self.power_count > 0).then_some((|| {
-            self.power_sum_mw as f64 / self.power_count as f64 / 1000.
-        })())
+        (self.power_count > 0).then(|| self.power_sum_mw as f64 / self.power_count as f64 / 1000.)
     }
 }
 
