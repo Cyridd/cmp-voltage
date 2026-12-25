@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "cmp-driver"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "libloading",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "cmp-voltage"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cmp-driver",
  "eframe",
